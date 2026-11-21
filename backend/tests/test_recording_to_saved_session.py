@@ -304,7 +304,7 @@ class RecordingToSavedSessionFlowTests(PipelineTestCase):
             mock.patch.object(export_import_router, 'copy_chroma_db', fake_copy_chroma_db),
             mock.patch.object(export_import_router, 'replace_chroma_db', mock.Mock()),
             mock.patch.object(
-                export_import_router, 'adopt_legacy_transcriptions', mock.Mock(return_value=0)
+                export_import_router, 'retag_transcriptions', mock.Mock(return_value=0)
             ),
         ]
         for patch in patches:
@@ -324,6 +324,9 @@ class RecordingToSavedSessionFlowTests(PipelineTestCase):
         await super().asyncTearDown()
 
     async def _upload(self, session_id: str | None = None) -> None:
+        # Recording is only accepted for the session the backend is running.
+        if session_id:
+            session_registry.activate(session_id)
         data = {'session_id': session_id} if session_id else None
         res = await self.client.post(
             '/processAudioData/transcribeAudioFile',

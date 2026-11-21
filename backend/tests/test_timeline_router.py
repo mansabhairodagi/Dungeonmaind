@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from app.api.routers import timeline as timeline_router_module
 from app.domain.map_store import map_store
 from app.domain.models import TimelineEvent, TimelineEventType
+from app.domain.session_state import session_registry
 from app.domain.timeline_store import timeline_store
 from app.functions.embedding.entity_extractor import ExtractedEntities
 from app.functions.geo.build_map import generate_map
@@ -43,7 +44,12 @@ class TimelineRouterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         await timeline_store.clear_session(SESSION_ID)
         await timeline_store.clear_session(OTHER_SESSION_ID)
+
         await map_store.clear_session(SESSION_ID)
+
+        # Writing is only accepted for the session the backend is running.
+        session_registry.activate(SESSION_ID)
+
         self.client = AsyncClient(transport=ASGITransport(app=_app()), base_url='http://test')
         self.addAsyncCleanup(self.client.aclose)
 

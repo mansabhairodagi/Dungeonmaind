@@ -98,9 +98,7 @@ class ExportImportRouterTestCase(unittest.IsolatedAsyncioTestCase):
         self.replace_chroma_db = mock.Mock()
         self.adopt_legacy = mock.Mock(return_value=0)
         patches = [
-            mock.patch.object(
-                export_import_router, 'adopt_legacy_transcriptions', self.adopt_legacy
-            ),
+            mock.patch.object(export_import_router, 'retag_transcriptions', self.adopt_legacy),
             mock.patch.object(export_import_router, 'SAVED_SESSIONS_DIR', self.saved_dir),
             mock.patch.object(export_import_router, 'DATA_DIR', self._tmp.name),
             mock.patch.object(export_import_router, 'copy_chroma_db', _fake_copy_chroma_db),
@@ -183,6 +181,7 @@ class ExportTests(ExportImportRouterTestCase):
         self.assertEqual((await self._map(self.draft_id))['locations'], [])
 
     async def test_export_uses_given_source_session_id(self) -> None:
+        session_registry.activate('Other/Source')
         await _seed('Other/Source')
 
         res = await self.client.post(
@@ -193,6 +192,18 @@ class ExportTests(ExportImportRouterTestCase):
         self.assertEqual(len(self._read('timeline.json')['events']), 2)
         self.assertEqual(len(await self._timeline(SAVED_ID)), 2)
         self.assertEqual(await self._timeline('Other/Source'), [])
+
+    async def test_export_of_a_session_the_backend_is_not_running_is_refused(self) -> None:
+        """A page left open on an earlier game must not overwrite a save."""
+        await _seed(self.draft_id)
+
+        res = await self.client.post(
+            '/exportImport/export', json={**EXPORT_BODY, 'source_session_id': 'Stale/Session'}
+        )
+
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertIn('active session', res.json()['detail'].lower())
+        self.assertFalse(os.path.exists(self.session_dir))
 
     async def test_export_of_session_without_recording_still_saves(self) -> None:
         res = await self.client.post('/exportImport/export', json=EXPORT_BODY)

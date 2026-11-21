@@ -30,6 +30,7 @@ from app.api.routers.map import router as map_router
 from app.api.routers.players import router as players_router
 from app.api.routers.process_audio_data import router as audio_router
 from app.api.routers.session import router as session_router
+from app.core.chat_store import chat_store
 from app.core.config import settings
 from app.domain.map_store import map_store
 from app.domain.models import Group, TimelineEvent, TimelineEventType
@@ -103,6 +104,10 @@ class FakeVectorStore:
             'documents': [row['document'] for row in rows],
             'metadatas': [dict(row['metadata']) for row in rows],
         }
+
+    def delete(self, ids) -> None:
+        removed = set(ids)
+        self.rows[:] = [row for row in self.rows if row['id'] not in removed]
 
     def update(self, ids, metadatas) -> None:
         updates = dict(zip(ids, metadatas))
@@ -192,6 +197,11 @@ class SessionIsolationTestCase(unittest.IsolatedAsyncioTestCase):
         self._original_db_path = settings.chroma_db_path
         store.group = Group()
         settings.chroma_db_path = self.main_db
+        self.sessions_file = os.path.join(self._tmp.name, 'data', 'sessions.json')
+        os.makedirs(os.path.dirname(self.sessions_file))
+        self._original_sessions_path = session_registry._path
+        session_registry._path = self.sessions_file
+        self.addCleanup(setattr, session_registry, '_path', self._original_sessions_path)
         session_registry.start_new()
         extractor = make_fake_extractor()
 
@@ -271,6 +281,9 @@ class SessionIsolationTestCase(unittest.IsolatedAsyncioTestCase):
         return await self.current_session()
 
     async def record(self, session_id: str | None, segments: list[dict]) -> None:
+        """Upload one chunk. Recording is only accepted for the active session."""
+        if session_id is not None and session_id not in ('unsaved', ''):
+            session_registry.activate(session_id)
         self.whisper.next_segments = segments
         res = await self.client.post(
             '/processAudioData/transcribeAudioFile',
@@ -278,6 +291,15 @@ class SessionIsolationTestCase(unittest.IsolatedAsyncioTestCase):
             data={'session_id': session_id} if session_id is not None else None,
         )
         self.assertEqual(res.status_code, 200, res.text)
+
+    async def post_chunk(self, session_id: str, segments: list[dict]):
+        """Upload a chunk exactly as a client would, without activating anything."""
+        self.whisper.next_segments = segments
+        return await self.client.post(
+            '/processAudioData/transcribeAudioFile',
+            files={'audio': ('chunk.webm', b'audio', 'audio/webm')},
+            data={'session_id': session_id},
+        )
 
     async def event_texts(self, session_id: str) -> list[str]:
         res = await self.client.get('/timeline/events', params={'session_id': session_id})
@@ -321,7 +343,7 @@ class SessionIsolationTestCase(unittest.IsolatedAsyncioTestCase):
             await transcript_store.clear_session(session_id)
             await timeline_store.clear_session(session_id)
             await map_store.clear_session(session_id)
-        fresh = SessionRegistry()
+        fresh = SessionRegistry(path=self.sessions_file)
         session_registry._uids = fresh._uids
         session_registry._active_session_id = fresh._active_session_id
         settings.chroma_db_path = self.main_db
@@ -455,7 +477,9 @@ class TwoSessionsNeverMixTests(SessionIsolationTestCase):
         await timeline_store.clear_session(first)
         await timeline_store.clear_session(second)
 
+        session_registry.activate(second)
         generated_second = await self.generate_events(second)
+        session_registry.activate(first)
         generated_first = await self.generate_events(first)
 
         self.assertEqual(generated_second.status_code, 200)
@@ -467,11 +491,13 @@ class TwoSessionsNeverMixTests(SessionIsolationTestCase):
     async def test_map_generation_uses_only_this_sessions_events(self) -> None:
         _, second = await self._play_two_games()
 
+
         res = await self.client.post(
             '/map/generate',
             json={'session_id': second},
             headers={'X-Player-Id': self.leader_id},
         )
+
 
         body = res.json()
         self.assertEqual(body['session_id'], second)
@@ -754,6 +780,129 @@ class SaveAndLoadKeepSessionsApartTests(SessionIsolationTestCase):
         # And a new game started afterwards does not inherit the adopted chunks.
         session_id = await self.new_game('Ben')
         self.assertEqual((await self.generate_events(session_id)).status_code, 404)
+
+    async def test_a_stale_tab_cannot_record_into_a_session_that_is_not_running(self) -> None:
+        """The bug: a tab left open on the previous session kept writing into it."""
+        first = await self.new_game('Ana')
+        await self.record(first, FIRST_HALF)
+        await self.save('Lost Mine', 'Session_1')
+        second = await self.new_game('Ben')
+        await self.record(second, OTHER_STORY)
+        chunks_before = [chunk['metadata']['session_id'] for chunk in self.stored_chunks()]
+
+        res = await self.post_chunk('Lost Mine/Session_1', SECOND_HALF)
+
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertIn('Lost Mine/Session_1', res.json()['detail'])
+        # Nothing was written, and neither session gained the stale audio.
+        tags = [chunk['metadata']['session_id'] for chunk in self.stored_chunks()]
+        self.assertEqual(tags, chunks_before)
+        self.assertEqual(await self.transcript_texts('Lost Mine/Session_1'), _texts(FIRST_HALF))
+        self.assertEqual(await self.transcript_texts(second), _texts(OTHER_STORY))
+
+    async def test_session_identity_survives_a_restart(self) -> None:
+        """The bug: a restart minted new uids, orphaning every stored recording."""
+        first = await self.new_game('Ana')
+        await self.record(first, FIRST_HALF)
+        await self.save('Lost Mine', 'Session_1')
+        uid_before = session_registry.uid_for('Lost Mine/Session_1')
+
+        await self.restart_backend()
+
+        self.assertEqual(session_registry.uid_for('Lost Mine/Session_1'), uid_before)
+        session_registry.activate('Lost Mine/Session_1')
+        await timeline_store.clear_session('Lost Mine/Session_1')
+        res = await self.generate_events('Lost Mine/Session_1')
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(await self.event_texts('Lost Mine/Session_1'), _texts(FIRST_HALF))
+
+    async def test_an_older_save_adopts_only_its_own_recordings(self) -> None:
+        """The bug: loading an older save claimed every untagged chunk in the copy."""
+        first = await self.new_game('Ana')
+        await self.record(first, WHOLE_SCRIPT)
+        second = await self.new_game('Cy')
+        await self.record(second, OTHER_STORY)
+        await self.save('Old Campaign', 'Session_1')
+        folder = os.path.join(self.saved_dir, 'Old Campaign', 'Session_1')
+        for name in ('transcript.json', 'timeline.json', 'map.json'):
+            path = os.path.join(folder, name)
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            del data['session_uid']
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(data, f)
+        saved_db = os.path.join(folder, 'chroma_db')
+        # Before Release 4 no chunk carried a session, not even another campaign's.
+        untagged = read_saved_chunks(saved_db)
+        self.assertEqual(len(untagged), 5)
+        for chunk in untagged:
+            chunk['metadata']['session_id'] = 'none'
+        write_saved_chunks(saved_db, untagged)
+        await self.restart_backend()
+
+        await self.load('Old Campaign', 'Session_1')
+        await timeline_store.clear_session('Old Campaign/Session_1')
+        res = await self.generate_events('Old Campaign/Session_1')
+
+        # Only the one line this session actually recorded comes back.
+        self.assertEqual(res.json()['events_generated'], 1)
+        self.assertEqual(await self.event_texts('Old Campaign/Session_1'), _texts(OTHER_STORY))
+        adopted_uid = session_registry.uid_for('Old Campaign/Session_1')
+        tags = [chunk['metadata']['session_id'] for chunk in self.stored_chunks()]
+        self.assertEqual(tags.count(adopted_uid), 1)
+        self.assertEqual(tags.count('none'), 4)
+
+    async def test_deleting_recordings_leaves_the_other_sessions_alone(self) -> None:
+        """The bug: the Configuration page's delete emptied every campaign at once."""
+        first = await self.new_game('Ana')
+        await self.record(first, FIRST_HALF)
+        await self.save('Lost Mine', 'Session_1')
+        second = await self.new_game('Ben')
+        await self.record(second, OTHER_STORY)
+        # The real delete path looks for a database file before touching anything.
+        open(os.path.join(self.main_db, 'chroma.sqlite3'), 'w').close()
+
+        embedding_model.delete_transcription_embeddings(session_id=second)
+
+        tags = [chunk['metadata']['session_id'] for chunk in self.stored_chunks()]
+        self.assertEqual(tags, [session_registry.uid_for('Lost Mine/Session_1')] * 2)
+        session_registry.activate('Lost Mine/Session_1')
+        await timeline_store.clear_session('Lost Mine/Session_1')
+        self.assertEqual((await self.generate_events('Lost Mine/Session_1')).status_code, 200)
+
+    async def test_a_conversation_belongs_to_the_session_it_was_held_in(self) -> None:
+        """The bug: chat history was kept per player only, so it followed them."""
+        first = await self.new_game('Ana')
+        player_id = next(iter(store.group.players))
+        await chat_store.append(first, player_id, 'user', 'Where are we?', [0.1])
+
+        second = await self.new_game('Ana')
+
+        self.assertEqual(await chat_store.history(second, player_id), [])
+        self.assertEqual(len(await chat_store.history(first, player_id)), 1)
+        await chat_store.clear_session(second)
+        self.assertEqual(len(await chat_store.history(first, player_id)), 1)
+
+    async def test_one_game_saved_under_two_names_does_not_share_one_identity(self) -> None:
+        """The bug: Save As gave both saves one uid, so each showed the other's lines."""
+        first = await self.new_game('Ana')
+        await self.record(first, FIRST_HALF)
+        await self.save('Lost Mine', 'Session_1')
+        # Save As on the same game: the live session moves on under the second name.
+        await self.save('Lost Mine', 'Session_2')
+        await self.record('Lost Mine/Session_2', SECOND_HALF)
+
+        await self.load('Lost Mine', 'Session_1')
+
+        self.assertNotEqual(
+            session_registry.uid_for('Lost Mine/Session_1'),
+            session_registry.uid_for('Lost Mine/Session_2'),
+        )
+        self.assertEqual(await self.transcript_texts('Lost Mine/Session_1'), _texts(FIRST_HALF))
+        await timeline_store.clear_session('Lost Mine/Session_1')
+        res = await self.generate_events('Lost Mine/Session_1')
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(await self.event_texts('Lost Mine/Session_1'), _texts(FIRST_HALF))
 
 
 if __name__ == '__main__':

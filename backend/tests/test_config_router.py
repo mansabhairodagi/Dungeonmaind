@@ -17,6 +17,7 @@ from app.api.routers import config_router
 from app.core.chat_store import chat_store
 from app.core.config import settings
 from app.domain.models import Group, Role
+from app.domain.session_state import session_registry
 from app.domain.store import store
 
 KNOWN_LLM = 'hf.co/bartowski/google_gemma-3-1b-it-qat-GGUF:Q5_K_M'
@@ -166,19 +167,27 @@ class SuccessfulChangeTests(ConfigRouterTestCase):
         self.reembed.assert_not_called()
         self.delete_transcriptions.assert_not_called()
 
-    async def test_clear_chat_clears_the_history(self) -> None:
-        await chat_store.append(self.player.id, 'user', 'Where are we?', [0.1])
+    async def test_clear_chat_clears_the_history_of_the_running_session_only(self) -> None:
+        running = session_registry.active_session_id
+        await chat_store.append(running, self.player.id, 'user', 'Where are we?', [0.1])
+        await chat_store.append('Other Campaign/Session_1', self.player.id, 'user', 'Who?', [0.1])
 
         res = await self.change(clear_chat=True)
 
         self.assertEqual(res.status_code, 200, res.text)
-        self.assertEqual(await chat_store.history(self.player.id), [])
+        self.assertEqual(await chat_store.history(running, self.player.id), [])
+        # Another campaign's conversation is not anybody's to clear from here.
+        self.assertEqual(
+            len(await chat_store.history('Other Campaign/Session_1', self.player.id)), 1
+        )
 
-    async def test_delete_transcriptions_is_applied(self) -> None:
+    async def test_delete_transcriptions_only_deletes_the_running_session(self) -> None:
         res = await self.change(delete_transcriptions=True)
 
         self.assertEqual(res.status_code, 200, res.text)
-        self.delete_transcriptions.assert_called_once_with()
+        self.delete_transcriptions.assert_called_once_with(
+            session_id=session_registry.active_session_id
+        )
 
 
 class InvalidValueTests(ConfigRouterTestCase):

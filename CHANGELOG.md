@@ -87,6 +87,32 @@ and a backend restart.
 - `TimelineEvent.timestamp` defaulted to an empty string, which made `GET /timeline/events`
   fail with a server error for any event created without a timestamp. It now defaults to `0.0`
 
+- **Session isolation, round two.** An independent review of Release 4 found six ways two
+  sessions could still mix. Each is fixed and each has a regression test that fails without
+  the fix (`backend/tests/test_session_isolation.py`):
+  - Any client could write into any session by sending its key, so a browser tab left open on
+    the previous game kept recording into it. Recording, `POST /timeline/generate`,
+    `POST /map/generate`, clearing or deleting events, deleting the map and `POST
+    /exportImport/export` now answer `409 Conflict` unless the key is the session the backend
+    is running (`backend/app/api/session_guard.py`). The recorder shows that message at once
+    instead of failing silently
+  - Loading a session saved before Release 4 claimed *every* untagged chunk in the restored
+    database, including other campaigns' recordings. Only the chunks whose text is in that
+    session's own `transcript.json` are adopted now (`retag_transcriptions`, which replaces
+    `adopt_legacy_transcriptions`)
+  - "Delete transcriptions" on the Configuration page emptied every campaign at once, and
+    "Clear chat" cleared every session's conversation. Both are limited to the running session
+  - Session uids were held in memory only, so a restart gave every saved session a new uid and
+    orphaned its recordings in ChromaDB. They are persisted in `backend/data/sessions.json`
+    (git-ignored) and read back on startup
+  - Saving one game under two names gave both saves the same uid, so each showed the other's
+    transcript. A uid that already belongs to another session is replaced by a fresh one, and
+    the session's own chunks are re-tagged to it
+  - Chat history was kept per player only, so questions and answers followed a player from one
+    campaign into the next. It is now kept per session and player
+  - Still deliberately open: reading another session's timeline or map over HTTP is not
+    refused, only writing is
+
 ### Technical Notes
 
 - Timeline, map and transcript are still held in memory while a session is running; they

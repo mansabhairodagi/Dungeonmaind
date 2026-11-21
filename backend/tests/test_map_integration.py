@@ -14,6 +14,7 @@ from app.base_models.map_base_models import (
 from app.domain.map_store import map_store
 from app.domain.models import Group, Role, TimelineEvent
 from app.domain.store import store
+from app.domain.session_state import session_registry
 from app.domain.timeline_store import timeline_store
 
 SESSION_ID = 'sess-integration'
@@ -43,6 +44,8 @@ class MapIntegrationTests(unittest.IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
+        # Writing endpoints only accept the active session.
+        session_registry.activate(SESSION_ID)
         await timeline_store.clear_all()
         await timeline_store.add_events(
             [

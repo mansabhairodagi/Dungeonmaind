@@ -400,6 +400,13 @@ export const useRecorderStore = defineStore('recorder', () => {
           console.warn('Could not read transcription error response:', error)
         }
 
+        if (res.status === 409) {
+          // This tab is still on a session the backend is no longer running.
+          // Nothing is being recorded, so say so now instead of at the end.
+          transcriptionStatus.value = message
+          return
+        }
+
         if (isFinalSegment) {
           transcriptionStatus.value = message
           canExportSession.value = true

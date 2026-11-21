@@ -45,6 +45,8 @@ class TranscribeAudioFileRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.json()['audio_offset'], 42.5)
 
     async def test_session_id_is_passed_to_transcription(self) -> None:
+        session_registry.activate('Lost Mine/Session_1')
+
         res = await self.client.post(
             '/processAudioData/transcribeAudioFile',
             files=AUDIO,

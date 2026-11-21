@@ -97,18 +97,19 @@ def copy_chroma_db(folder_path: str) -> None:
 
 # Not sure if this is wanted for all players, if they are kept seperately for each player. Would also e necessary to save the player uuid in the file or filename
 # to know in the read in, which one belongs to which
-async def export_chat_history_of_player(player_id: UUID, folder_path: str) -> None:
+async def export_chat_history_of_player(player_id: UUID, folder_path: str, session_id: str) -> None:
     """Export the chat history of a given player to a TXT file.
 
     Args:
         player_id: The UUID of the player.
         folder_path: Directory where the chat file will be saved.
+        session_id: Key of the session whose conversation is exported.
 
     Raises:
         ValueError: If no chat history is found for the player.
     """
 
-    history = await chat_store.history(player_id)
+    history = await chat_store.history(session_id, player_id)
 
     if not history:
         raise ValueError(f'No chat history found for player {player_id}')

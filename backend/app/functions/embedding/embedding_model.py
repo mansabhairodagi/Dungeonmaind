@@ -3,6 +3,7 @@
 import os
 import shutil
 import time
+from collections.abc import Iterable
 from uuid import UUID
 
 import numpy as np
@@ -177,44 +178,61 @@ def embedd_transcriptions(
     return documents
 
 
-def adopt_legacy_transcriptions(session_id: str, persist_directory: str | None = None) -> int:
-    """Assign transcription chunks without a session to the given session.
+def _normalize_chunk_text(text: str) -> str:
+    """Normalize whitespace so a stored chunk can be matched to a transcript line."""
+    return ' '.join(str(text).split())
 
-    Sessions saved before chunks were tagged contain transcriptions marked
-    with the placeholder session ``none``. When such a session is loaded, the
-    chunks in its own database copy are tagged with the loaded session, so
-    they can be found again. The saved original is not touched.
+
+def retag_transcriptions(
+    texts: Iterable[str], from_uid: str, to_uid: str, persist_directory: str | None = None
+) -> int:
+    """Move one session's transcription chunks from one session uid to another.
+
+    Only the chunks whose text appears in ``texts`` are moved, which is what
+    keeps an import from claiming another campaign's recordings: before
+    Release 4 every campaign shared one ChromaDB and every save copied the
+    whole store, so a saved database holds chunks that belong elsewhere.
 
     Args:
-        session_id: Key of the session that takes over the untagged chunks.
+        texts: The session's own transcript lines, from its transcript.json.
+        from_uid: The uid the chunks carry now (``none`` for an untagged save).
+        to_uid: The uid of the session they belong to.
         persist_directory (str | None): Optional custom ChromaDB path.
 
     Returns:
-        The number of chunks that were assigned.
+        The number of chunks that were re-tagged.
     """
     if persist_directory is None:
         persist_directory = settings.chroma_db_path
+
+    wanted = {_normalize_chunk_text(text) for text in texts if str(text).strip()}
+    if not wanted or from_uid == to_uid:
+        return 0
 
     if not os.path.exists(os.path.join(persist_directory, 'chroma.sqlite3')):
         return 0
 
     collection = Chroma(persist_directory=persist_directory)._collection
     entries = collection.get(
-        where={'$and': [{'source': 'transcriptions'}, {'session_id': LEGACY_TRANSCRIPT_UID}]},
-        include=['metadatas'],
+        where={'$and': [{'source': 'transcriptions'}, {'session_id': from_uid}]},
+        include=['documents', 'metadatas'],
     )
     ids = entries.get('ids') or []
-    if not ids:
+    documents = entries.get('documents') or []
+    metadatas = entries.get('metadatas') or []
+
+    matched_ids = []
+    matched_metadatas = []
+    for chunk_id, document, metadata in zip(ids, documents, metadatas):
+        if _normalize_chunk_text(document) in wanted:
+            matched_ids.append(chunk_id)
+            matched_metadatas.append({**(metadata or {}), 'session_id': to_uid})
+
+    if not matched_ids:
         return 0
 
-    session_uid = session_registry.uid_for(session_id)
-    metadatas = [
-        {**(metadata or {}), 'session_id': session_uid}
-        for metadata in entries.get('metadatas') or []
-    ]
-    collection.update(ids=ids, metadatas=metadatas)
-    print(f'Assigned {len(ids)} untagged transcriptions to session {session_id}')
-    return len(ids)
+    collection.update(ids=matched_ids, metadatas=matched_metadatas)
+    return len(matched_ids)
 
 
 def embedd_rulebook(
@@ -283,11 +301,16 @@ def read_text_files(rulebook_folder: str | None = None) -> tuple[list[str], list
     return texts, txt_paths
 
 
-def delete_transcription_embeddings(persist_directory: str | None = None):
-    """Delete all transcription documents from ChromaDB.
+def delete_transcription_embeddings(
+    persist_directory: str | None = None, session_id: str | None = None
+):
+    """Delete transcription documents from ChromaDB.
 
     Args:
         persist_directory (str | None): Optional custom ChromaDB path.
+        session_id (str | None): Only delete the recordings of this session.
+            ``None`` deletes every session's recordings, which is what startup
+            maintenance wants and what a user never triggers.
     """
     if persist_directory is None:
         persist_directory = settings.chroma_db_path
@@ -302,7 +325,10 @@ def delete_transcription_embeddings(persist_directory: str | None = None):
     vectorstore = Chroma(persist_directory=persist_directory, embedding_function=embedding_model)
 
     collection = vectorstore._collection
-    all_docs = collection.get(include=['metadatas'])
+    if session_id is None:
+        all_docs = collection.get(include=['metadatas'])
+    else:
+        all_docs = collection.get(where=_transcription_filter(session_id), include=['metadatas'])
 
     ids_to_delete = [
         doc_id
@@ -518,7 +544,7 @@ def embed_text(embedding_text: str) -> list[float]:
 
 
 async def embedding_search_on_chat_history(
-    query: str, query_embedding: list[float], player_id: UUID
+    query: str, query_embedding: list[float], player_id: UUID, session_id: str
 ) -> list[dict]:
     """Perform similarity search over in-memory chat history embeddings.
 
@@ -529,6 +555,7 @@ async def embedding_search_on_chat_history(
         query: The user's original query text.
         query_embedding: The embedding vector for the query.
         player_id: The player's UUID.
+        session_id: Key of the session whose conversation is searched.
 
     Returns:
         List of chat history message dicts, highest similarity first,
@@ -537,7 +564,7 @@ async def embedding_search_on_chat_history(
     top_k = settings.embedding_top_k
     query_embedding = np.array(query_embedding)
 
-    history = await chat_store.history(player_id)
+    history = await chat_store.history(session_id, player_id)
     if not history or len(query_embedding) == 0:
         query_as_history = [{'role': 'user', 'content': query}]
         return query_as_history

@@ -11,6 +11,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.api.mappers.map_mapper import map_edge_to_out, map_location_to_out
 from app.api.mappers.timeline_mapper import timeline_event_to_out
 from app.api.routers.players import _require_leader
+
+from app.api.session_guard import resolve_for_write
+from app.core.bus import bus
+
 from app.base_models.map_base_models import (
     MapConnectionRequest,
     MapDeleteResponse,
@@ -411,7 +415,7 @@ async def generate_session_map(
         MapGenerateResponse with the counts and full contents of the
         generated graph.
     """
-    session_id = session_registry.resolve(req.session_id)
+    session_id = resolve_for_write(req.session_id)
     locations, edges = await generate_map(session_id)
     await _broadcast_map(session_id, locations, edges)
     return MapGenerateResponse(
@@ -660,7 +664,7 @@ async def delete_map(
     Returns:
         MapDeleteResponse indicating whether a saved map was removed.
     """
-    session_id = session_registry.resolve(session_id)
+    session_id = resolve_for_write(session_id)
     deleted = await map_store.clear_session(session_id)
     locations, edges = await _session_edges(session_id)
     await _broadcast_map(session_id, locations, edges)

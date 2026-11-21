@@ -1,11 +1,13 @@
 """REST API router for exporting, importing, and managing saved sessions."""
 
+import logging
 import os
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, status
 
 from app.api.mappers.player_mapper import player_to_out
+from app.api.session_guard import resolve_for_write
 from app.base_models.export_import_models import (
     Campaigns,
     DeleteRequest,
@@ -17,9 +19,9 @@ from app.base_models.export_import_models import (
 from app.base_models.schemas import PlayerOut
 from app.core.bus import bus
 from app.core.config import settings
-from app.domain.session_state import session_registry
+from app.domain.session_state import LEGACY_TRANSCRIPT_UID, session_registry
 from app.domain.store import store
-from app.functions.embedding.embedding_model import adopt_legacy_transcriptions
+from app.functions.embedding.embedding_model import retag_transcriptions
 from app.functions.export_import.delete_session import delete_folder
 from app.functions.export_import.export_session import (
     copy_chroma_db,
@@ -34,6 +36,7 @@ from app.functions.export_import.import_session import (
 )
 from app.functions.export_import.session_files import (
     SessionFileError,
+    SessionFiles,
     apply_session_files,
     build_session_id,
     read_session_files,
@@ -41,6 +44,50 @@ from app.functions.export_import.session_files import (
 )
 
 router = APIRouter()
+
+logger = logging.getLogger(__name__)
+
+
+def _bind_saved_transcriptions(session_files: SessionFiles, session_id: str) -> None:
+    """Make the restored database copy's own chunks belong to this session.
+
+    Two kinds of save need this. One made before Release 4 carries no session
+    uid, and its chunks are tagged with the placeholder uid; one saved a second
+    time under another name carries a uid that now belongs to the other
+    session. In both cases only the chunks listed in this session's own
+    transcript.json are re-tagged, so the rest of the copied database, which
+    belongs to other sessions, is left exactly as it is.
+
+    Nothing is deleted, and a failure here only costs retrieval for this one
+    session, so it is logged instead of failing the import.
+
+    Args:
+        session_files: The files read from the saved session folder.
+        session_id: Key of the session that was just loaded.
+    """
+    texts = [segment.text for segment in session_files.segments]
+    if not texts:
+        if session_files.session_uid is None:
+            logger.warning(
+                'Session %s was saved before transcripts were stored per session, so its '
+                'recordings cannot be attributed to it. Questions and Generate Events will '
+                'find nothing for it until it is recorded again.',
+                session_id,
+            )
+        return
+
+    source_uid = session_files.session_uid or LEGACY_TRANSCRIPT_UID
+    target_uid = session_registry.uid_for(session_id)
+    if source_uid == target_uid:
+        return
+
+    try:
+        moved = retag_transcriptions(texts, from_uid=source_uid, to_uid=target_uid)
+    except Exception as exc:
+        logger.warning('Could not attach the transcript of %s to it: %s', session_id, exc)
+        return
+    logger.info('Attached %s transcript chunks to session %s', moved, session_id)
+
 
 # Have to add error handling and finish the import stuff
 
@@ -62,6 +109,7 @@ async def export_session(req: ExportRequest) -> None:
             (the active session by default).
 
     Raises:
+        HTTPException 409: If the key is not the active session.
         HTTPException 500: If a session file could not be saved.
     """
     campaign_folder_path = os.path.join(SAVED_SESSIONS_DIR, req.campaign_name)
@@ -79,7 +127,7 @@ async def export_session(req: ExportRequest) -> None:
         await save_session_folder(
             campaign_folder_path,
             req.session_name,
-            source_session_id=session_registry.resolve(req.source_session_id),
+            source_session_id=resolve_for_write(req.source_session_id),
             target_session_id=build_session_id(req.campaign_name, req.session_name),
             writers=(export_group_to_json, export_settings_to_json, copy_chroma_db),
         )
@@ -120,13 +168,7 @@ async def import_session(req: ImportRequest, request: Request) -> PlayerOut:
     replace_chroma_db(folder_path, DATA_DIR)
     session_id = build_session_id(req.campaign_name, req.session_name)
     await apply_session_files(session_files, session_id)
-    if session_files.session_uid is None:
-        # Saved before transcript chunks carried a session: the untagged chunks in
-        # this session's own database copy belong to it.
-        try:
-            adopt_legacy_transcriptions(session_id)
-        except Exception as exc:
-            print(f'Warning: could not assign older transcriptions to {session_id}: {exc}')
+    _bind_saved_transcriptions(session_files, session_id)
 
     # Maybe the publishing has to be player by player, so that actually only those players are shown, which actually
     # newly logged in the loaded session

@@ -73,11 +73,11 @@ async def run_llm(req: LLMRequest) -> StreamingResponse:
 
     embedded_request = embed_text(req.input_string)
     top_k_chat_history = await embedding_search_on_chat_history(
-        req.input_string, embedded_request, player.id
+        req.input_string, embedded_request, player.id, session_id
     )
 
     # Maybe move this to the end
-    await chat_store.append(player.id, 'user', req.input_string, embedded_request)
+    await chat_store.append(session_id, player.id, 'user', req.input_string, embedded_request)
 
     context = ''
     # sources = [doc.metadata.get("source") for doc in retrieved_docs]
@@ -121,7 +121,7 @@ async def run_llm(req: LLMRequest) -> StreamingResponse:
 
         llm_resp = ''
         # komplette History
-        await chat_store.history(player.id)
+        await chat_store.history(session_id, player.id)
         chat_history.insert(0, system_prompt)
         # print("----------")
         print(chat_history)
@@ -132,7 +132,7 @@ async def run_llm(req: LLMRequest) -> StreamingResponse:
         # 4) Antwort speichern
         print(llm_resp)
         embedded_response = embed_text(llm_resp)
-        await chat_store.append(player.id, 'assistant', llm_resp, embedded_response)
+        await chat_store.append(session_id, player.id, 'assistant', llm_resp, embedded_response)
 
     return StreamingResponse(
         event_generator(system_message, top_k_chat_history), media_type='text/plain'

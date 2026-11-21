@@ -5,6 +5,7 @@ import logging
 from fastapi import APIRouter, HTTPException, Query, status
 
 from app.api.mappers.timeline_mapper import timeline_event_to_out
+from app.api.session_guard import resolve_for_write
 from app.base_models.timeline_base_models import (
     TimelineDeleteResponse,
     TimelineEventListResponse,
@@ -74,7 +75,13 @@ async def delete_event(event_id: str) -> TimelineDeleteResponse:
 
     Returns:
         TimelineDeleteResponse: TimelineDeleteResponse indicating success.
+
+    Raises:
+        HTTPException 409: If the event belongs to another session.
     """
+    event = await timeline_store.get_event(event_id)
+    if event is not None:
+        resolve_for_write(event.session_id)
     deleted = await timeline_store.delete_event(event_id)
     return TimelineDeleteResponse(deleted=deleted, event_id=event_id)
 
@@ -90,8 +97,11 @@ async def clear_session_events(
 
     Returns:
         TimelineDeleteResponse: TimelineDeleteResponse indicating success.
+
+    Raises:
+        HTTPException 409: If the key is not the active session.
     """
-    await timeline_store.clear_session(session_registry.resolve(session_id))
+    await timeline_store.clear_session(resolve_for_write(session_id))
     return TimelineDeleteResponse(deleted=True, event_id=None)
 
 
@@ -110,8 +120,9 @@ async def generate_events(req: TimelineGenerateRequest) -> TimelineGenerateRespo
 
     Raises:
         HTTPException 404: If no transcription documents are found.
+        HTTPException 409: If the key is not the active session.
     """
-    session_id = session_registry.resolve(req.session_id)
+    session_id = resolve_for_write(req.session_id)
     docs = get_all_transcription_documents(session_id=session_id)
     if not docs:
         raise HTTPException(

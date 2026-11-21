@@ -11,6 +11,7 @@ from app.base_models.config_base_models import (
 )
 from app.core.chat_store import chat_store
 from app.core.config import settings
+from app.domain.session_state import session_registry
 from app.domain.store import store
 from app.functions.embedding.embedding_model import (
     delete_transcription_embeddings,
@@ -136,11 +137,13 @@ async def change_config(request: ConfigRequest) -> ConfigChangeResponse:
                 store.group.get_player(request.player_id)
             except KeyError:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, detail='Player not found')
-            await chat_store.clear_all()
+            # Only the running session's conversation, never every campaign's.
+            await chat_store.clear_session(session_registry.active_session_id)
             logger.info('[CONFIG] Chat Verlauf gelöscht.')
 
         if request.delete_transcriptions:
-            delete_transcription_embeddings()
+            # Only the running session's recordings, never every campaign's.
+            delete_transcription_embeddings(session_id=session_registry.active_session_id)
             logger.info('[CONFIG] Embedded transcriptions deleted')
 
         if settings.embedding_model != request.embedding_model:

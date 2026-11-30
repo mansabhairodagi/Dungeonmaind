@@ -1,5 +1,6 @@
 """HTTP-level tests for the audio upload/transcription endpoint."""
 
+import tempfile
 import unittest
 from unittest import mock
 
@@ -7,6 +8,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from app.api.routers import process_audio_data as audio_router_module
+from app.core.config import settings
 from app.domain.session_state import session_registry
 from app.functions.process_audio_data.transcribe_audio import TranscribedChunk
 
@@ -25,6 +27,14 @@ def _app() -> FastAPI:
 
 class TranscribeAudioFileRouterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        # Keep the session registry file out of the real data folder.
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root_patch = mock.patch.object(settings, 'backend_root_path', self._tmp.name)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        self.addCleanup(session_registry.start_new)
+
         self.transcribe = mock.AsyncMock(
             return_value=TranscribedChunk(segments=SEGMENTS, audio_offset=42.5)
         )
@@ -74,6 +84,21 @@ class TranscribeAudioFileRouterTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.transcribe.await_args.kwargs['session_id'], active)
         self.assertNotIn(active, ('unsaved', 'default'))
+
+    async def test_a_key_the_backend_is_not_running_is_refused(self) -> None:
+        """A tab left open on an earlier game must not record into it."""
+        session_registry.activate('Lost Mine/Session_1')
+        session_registry.start_new()
+
+        res = await self.client.post(
+            '/processAudioData/transcribeAudioFile',
+            files=AUDIO,
+            data={'session_id': 'Lost Mine/Session_1'},
+        )
+
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertIn('Lost Mine/Session_1', res.json()['detail'])
+        self.transcribe.assert_not_awaited()
 
     async def test_transcription_error_returns_500_with_reason(self) -> None:
         self.transcribe.side_effect = RuntimeError('ffmpeg not found')

@@ -11,10 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.api.mappers.map_mapper import map_edge_to_out, map_location_to_out
 from app.api.mappers.timeline_mapper import timeline_event_to_out
 from app.api.routers.players import _require_leader
-
 from app.api.session_guard import resolve_for_write
-from app.core.bus import bus
-
 from app.base_models.map_base_models import (
     MapConnectionRequest,
     MapDeleteResponse,
@@ -491,6 +488,7 @@ async def _validated_tag(req: MapRelationshipTagRequest) -> str:
         The resolved session id.
 
     Raises:
+        HTTPException 409: If the key is not the session the backend is running.
         HTTPException 422: If the relationship is not taggable or both ends
             are the same place.
         HTTPException 404: If either place is not on the session map.
@@ -505,7 +503,7 @@ async def _validated_tag(req: MapRelationshipTagRequest) -> str:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, detail='A place cannot relate to itself'
         )
-    session_id = session_registry.resolve(req.session_id)
+    session_id = resolve_for_write(req.session_id)
     _, locations = await _session_events_and_locations(session_id)
     known = {location.id for location in locations}
     if req.from_location_id not in known or req.to_location_id not in known:
@@ -517,8 +515,14 @@ async def _validated_tag(req: MapRelationshipTagRequest) -> str:
 async def rename_map_location(
     req: MapRenameRequest, _leader: DomainPlayer = Depends(_require_leader)
 ) -> MapGraphResponse:
-    """Rename a place. Leader-only. Stored in map_overrides.json and reapplied on regenerate."""
-    session_id = session_registry.resolve(req.session_id)
+    """Rename a place. Leader-only, and only in the session the backend is running.
+
+    Stored in map_overrides.json and reapplied on regenerate.
+
+    Raises:
+        HTTPException 409: If the key is not the active session.
+    """
+    session_id = resolve_for_write(req.session_id)
     name = req.canonical_name.strip()
     if not name:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Name is required')
@@ -534,7 +538,7 @@ async def merge_map_locations(
     req: MapMergeRequest, _leader: DomainPlayer = Depends(_require_leader)
 ) -> MapGraphResponse:
     """Fold source places into a surviving target. Leader-only."""
-    session_id = session_registry.resolve(req.session_id)
+    session_id = resolve_for_write(req.session_id)
     locations, edges = await _session_edges(session_id)
     _require_place(locations, req.target_location_id)
     sources = [item.strip() for item in req.source_location_ids if item and item.strip()]
@@ -553,7 +557,7 @@ async def split_map_location(
     req: MapSplitRequest, _leader: DomainPlayer = Depends(_require_leader)
 ) -> MapGraphResponse:
     """Carve a new place out of an existing one. Leader-only."""
-    session_id = session_registry.resolve(req.session_id)
+    session_id = resolve_for_write(req.session_id)
     name = req.canonical_name.strip()
     if not name:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Name is required')
@@ -572,7 +576,7 @@ async def connect_map_locations(
     req: MapConnectionRequest, _leader: DomainPlayer = Depends(_require_leader)
 ) -> MapGraphResponse:
     """Add a link between two places. Leader-only."""
-    session_id = session_registry.resolve(req.session_id)
+    session_id = resolve_for_write(req.session_id)
     if req.from_location_id == req.to_location_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail='Choose two different places')
     locations, edges = await _session_edges(session_id)
@@ -590,7 +594,7 @@ async def disconnect_map_locations(
     req: MapConnectionRequest, _leader: DomainPlayer = Depends(_require_leader)
 ) -> MapGraphResponse:
     """Remove a link between two places. Leader-only."""
-    session_id = session_registry.resolve(req.session_id)
+    session_id = resolve_for_write(req.session_id)
     locations, edges = await _session_edges(session_id)
     _require_place(locations, req.from_location_id)
     _require_place(locations, req.to_location_id)

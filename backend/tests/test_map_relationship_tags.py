@@ -11,6 +11,7 @@ from app.api.routers.map import router as map_router
 from app.core.config import settings
 from app.domain.map_store import map_store
 from app.domain.models import Group, Role, TimelineEvent
+from app.domain.session_state import session_registry
 from app.domain.store import store
 from app.domain.timeline_store import timeline_store
 from app.domain.transcript_store import TranscriptSegment, transcript_store
@@ -38,6 +39,10 @@ class MapRelationshipTagTests(unittest.IsolatedAsyncioTestCase):
         patch = mock.patch.object(settings, 'backend_root_path', self._tmp.name)
         patch.start()
         self.addCleanup(patch.stop)
+
+        # Tagging writes, so the backend has to be running this session.
+        self.addCleanup(session_registry.start_new)
+        session_registry.activate(SESSION_ID)
 
         self._original_group = store.group
         store.group = Group()

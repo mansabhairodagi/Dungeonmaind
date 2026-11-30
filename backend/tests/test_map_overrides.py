@@ -277,13 +277,22 @@ class MapOverridesRouterTests(unittest.IsolatedAsyncioTestCase):
         from httpx import ASGITransport, AsyncClient
 
         from app.api.routers.map import router as map_router
+        from app.core.config import settings
         from app.domain.map_store import map_store
         from app.domain.models import Group, Role, TimelineEvent
+        from app.domain.session_state import session_registry
         from app.domain.store import store
         from app.domain.timeline_store import timeline_store
 
         self.tmpdir = tempfile.TemporaryDirectory()
         self.path = Path(self.tmpdir.name) / 'map_overrides.json'
+        # Keep the session registry inside this test's own folder.
+        root_patch = patch.object(settings, 'backend_root_path', self.tmpdir.name)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        # Editing a map writes, so the backend has to be running this session.
+        self.addCleanup(session_registry.start_new)
+        session_registry.activate('sess-overrides')
         self.patcher = patch(
             'app.functions.geo.map_overrides.default_overrides_path', return_value=self.path
         )
@@ -569,6 +578,54 @@ class MapOverridesRouterTests(unittest.IsolatedAsyncioTestCase):
             ['Velmora Crossing', 'Silver Lake'],
         )
         self.assertEqual(published[1]['locations'][0]['canonical_name'], 'The Crossing')
+
+    async def test_editing_the_map_of_a_session_that_is_not_running_is_refused(self) -> None:
+        """A GIS edit is a write, so it may only touch the running session."""
+        from app.domain.models import Role
+        from app.domain.session_state import session_registry
+        from app.domain.store import store
+
+        await self._post('/map/generate', json={'session_id': 'sess-overrides'})
+        before = self.path.read_text(encoding='utf-8') if self.path.exists() else ''
+        session_registry.start_new()
+
+        rename = await self._post(
+            '/map/overrides/rename',
+            json={
+                'session_id': 'sess-overrides',
+                'location_id': 'loc_1',
+                'canonical_name': 'Nope',
+            },
+        )
+        generate = await self._post('/map/generate', json={'session_id': 'sess-overrides'})
+        tag = await self._post(
+            '/map/relationships',
+            json={
+                'session_id': 'sess-overrides',
+                'from_location_id': 'loc_1',
+                'to_location_id': 'loc_2',
+                'relationship': 'near',
+            },
+        )
+
+        for response in (rename, generate, tag):
+            self.assertEqual(response.status_code, 409, response.text)
+        # The refused edits left no trace in map_overrides.json.
+        after = self.path.read_text(encoding='utf-8') if self.path.exists() else ''
+        self.assertEqual(after, before)
+        self.assertEqual(load_session_overrides('sess-overrides', path=self.path).renames, [])
+        # Who you are is still checked before which session you are in.
+        member = store.group.add_player('Kim', Role.member)
+        as_member = await self.client.post(
+            '/map/overrides/rename',
+            json={
+                'session_id': 'sess-overrides',
+                'location_id': 'loc_1',
+                'canonical_name': 'Nope',
+            },
+            headers={'X-Player-Id': str(member.id)},
+        )
+        self.assertEqual(as_member.status_code, 403, as_member.text)
 
     async def test_inactive_leader_can_still_edit_the_map(self) -> None:
         from app.domain.models import PlayerStatus

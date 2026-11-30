@@ -65,20 +65,32 @@ class SessionRegistry:
     Attributes:
         _uids: Mapping from session key to its permanent uid.
         _active_session_id: Key of the session the backend is running.
-        _path: File the registry is written to, or None to keep it in memory.
+        _explicit_path: File to store the registry in, ``''`` to keep it in
+            memory, or None to take it from the settings on every access.
     """
 
     def __init__(self, path: str | None = None) -> None:
         self._uids: dict[str, str] = {}
         self._active_session_id = ''
-        self._path = path if path is not None else self._default_path()
+        self._explicit_path = path
         if not self._load():
             self.start_new()
 
-    @staticmethod
-    def _default_path() -> str:
-        """Return the file the registry is stored in."""
+    @property
+    def _path(self) -> str:
+        """File the registry is stored in.
+
+        Resolved on every access rather than once at import, so that a test
+        which points ``backend_root_path`` at a temporary folder does not
+        write into the real data directory.
+        """
+        if self._explicit_path is not None:
+            return self._explicit_path
         return os.path.join(settings.backend_root_path, 'data', SESSIONS_FILE)
+
+    @_path.setter
+    def _path(self, path: str | None) -> None:
+        self._explicit_path = path
 
     def _load(self) -> bool:
         """Read a previously stored registry.

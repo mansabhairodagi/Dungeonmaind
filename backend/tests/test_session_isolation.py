@@ -199,10 +199,6 @@ class SessionIsolationTestCase(unittest.IsolatedAsyncioTestCase):
         settings.chroma_db_path = self.main_db
         self.sessions_file = os.path.join(self._tmp.name, 'data', 'sessions.json')
         os.makedirs(os.path.dirname(self.sessions_file))
-        self._original_sessions_path = session_registry._path
-        session_registry._path = self.sessions_file
-        self.addCleanup(setattr, session_registry, '_path', self._original_sessions_path)
-        session_registry.start_new()
         extractor = make_fake_extractor()
 
         def fake_copy_chroma_db(folder_path: str) -> None:
@@ -244,6 +240,11 @@ class SessionIsolationTestCase(unittest.IsolatedAsyncioTestCase):
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
+
+        # Only now, with backend_root_path pointing at this test's folder, does the
+        # registry write its file there instead of into the real data directory.
+        session_registry.start_new()
+        self.addCleanup(session_registry.start_new)
 
         application = FastAPI()
         application.include_router(session_router, prefix='/session')
@@ -343,7 +344,7 @@ class SessionIsolationTestCase(unittest.IsolatedAsyncioTestCase):
             await transcript_store.clear_session(session_id)
             await timeline_store.clear_session(session_id)
             await map_store.clear_session(session_id)
-        fresh = SessionRegistry(path=self.sessions_file)
+        fresh = SessionRegistry()
         session_registry._uids = fresh._uids
         session_registry._active_session_id = fresh._active_session_id
         settings.chroma_db_path = self.main_db
@@ -419,6 +420,30 @@ class SessionIdentityTests(SessionIsolationTestCase):
         self.assertEqual(await self.current_session(), second)
         self.assertEqual(await self.event_texts(second), [])
         self.assertEqual(await self.event_texts(first), _texts(FIRST_HALF))
+
+
+class SessionRegistryFileTests(unittest.IsolatedAsyncioTestCase):
+    """Where the registry stores itself, so tests never touch the real data folder."""
+
+    async def test_the_registry_file_follows_the_configured_data_folder(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(session_registry.start_new)
+        expected = os.path.join(tmp.name, 'data', 'sessions.json')
+
+        with mock.patch.object(settings, 'backend_root_path', tmp.name):
+            # The registry that was built at import time has to notice this too,
+            # or a test run writes into the real data folder.
+            session_id = session_registry.start_new()
+
+            self.assertTrue(os.path.isfile(expected), f'{expected} was not written')
+            with open(expected, encoding='utf-8') as f:
+                stored = json.load(f)
+            self.assertEqual(stored['active_session_id'], session_id)
+            # And it is read back, so a restart keeps the same uid.
+            self.assertEqual(
+                SessionRegistry().uid_for(session_id), session_registry.uid_for(session_id)
+            )
 
 
 class TwoSessionsNeverMixTests(SessionIsolationTestCase):

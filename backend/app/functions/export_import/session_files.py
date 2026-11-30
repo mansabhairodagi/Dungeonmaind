@@ -30,6 +30,7 @@ from app.domain.models import TimelineEvent
 from app.domain.session_state import session_registry
 from app.domain.timeline_store import timeline_store
 from app.domain.transcript_store import TranscriptSegment, transcript_store
+from app.functions.geo.map_overrides import rekey_session_overrides
 
 TRANSCRIPT_FILE = 'transcript.json'
 TIMELINE_FILE = 'timeline.json'
@@ -281,7 +282,7 @@ async def load_session_files(folder_path: str, session_id: str) -> SessionFiles:
 
 
 async def rekey_session(old_session_id: str, new_session_id: str) -> None:
-    """Move a session's transcript, timeline and map to a new session ID.
+    """Move a session's transcript, timeline, map and map corrections to a new ID.
 
     The session keeps its permanent uid, so its transcript chunks in the
     vector database stay attached to it without being rewritten.
@@ -289,6 +290,9 @@ async def rekey_session(old_session_id: str, new_session_id: str) -> None:
     await transcript_store.rename_session(old_session_id, new_session_id)
     await timeline_store.rename_session(old_session_id, new_session_id)
     await map_store.rename_session(old_session_id, new_session_id)
+    # The DM's map corrections are stored per session key, so they have to
+    # follow the session or the saved map comes back uncorrected.
+    await asyncio.to_thread(rekey_session_overrides, old_session_id, new_session_id)
     session_registry.rename(old_session_id, new_session_id)
 
 

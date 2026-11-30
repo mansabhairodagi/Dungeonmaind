@@ -95,6 +95,36 @@ def save_session_overrides(
     _write_document(store_path, document)
 
 
+def rekey_session_overrides(
+    old_session_id: str, new_session_id: str, path: Path | None = None
+) -> bool:
+    """Move one session's DM corrections to its new session key.
+
+    Saving a session renames it from its draft key to campaign/session. The
+    corrections are stored per session key, so without this move a DM's
+    renames, merges, splits and hand-drawn links would be left behind under
+    the draft key and the saved map would come back uncorrected.
+
+    Args:
+        old_session_id: Key the corrections are stored under.
+        new_session_id: Key the session now has.
+        path: Optional override path.
+
+    Returns:
+        True if corrections were moved.
+    """
+    if old_session_id == new_session_id:
+        return False
+    store_path = path or default_overrides_path()
+    document = load_overrides_document(store_path)
+    payload = document['sessions'].pop(old_session_id, None)
+    if payload is None:
+        return False
+    document['sessions'][new_session_id] = payload
+    _write_document(store_path, document)
+    return True
+
+
 def record_rename(
     session_id: str, location_id: str, canonical_name: str, path: Path | None = None
 ) -> SessionMapOverrides:

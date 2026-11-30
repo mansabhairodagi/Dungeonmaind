@@ -416,6 +416,27 @@ class SessionKeyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await timeline_store.get_session_events('old'), [])
         await _clear('old', 'new')
 
+    async def test_rename_takes_the_dms_map_corrections_along(self) -> None:
+        """Saving a session must not strand its map edits under the draft key."""
+        from app.core.config import settings
+        from app.functions.geo.map_overrides import load_session_overrides, record_rename
+
+        await _clear('draft-abc123def456', SAVED_ID)
+        await _seed('draft-abc123def456')
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(settings, 'backend_root_path', tmp):
+                record_rename('draft-abc123def456', 'loc_1', 'The Rusty Anchor')
+
+                await session_files.rekey_session('draft-abc123def456', SAVED_ID)
+
+                moved = load_session_overrides(SAVED_ID)
+                self.assertEqual(
+                    [item.canonical_name for item in moved.renames], ['The Rusty Anchor']
+                )
+                left_behind = load_session_overrides('draft-abc123def456')
+                self.assertEqual(left_behind.renames, [])
+        await _clear('draft-abc123def456', SAVED_ID)
+
 
 if __name__ == '__main__':
     unittest.main()

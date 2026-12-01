@@ -4,9 +4,11 @@
 
 ### Overview
 
-Release 4 continues the Geographic Mapping feature. This first part makes a session's
-transcript, timeline and map part of a saved session, so they survive saving, loading
-and a backend restart.
+Release 4 completes the Geographic Mapping feature. A session's transcript, timeline and map
+are part of a saved session and survive saving, loading and a backend restart. The map is
+built from the timeline and from spatial relationships spoken in the transcript, the DM can
+correct it, every player sees changes live, and a place on the map plays the recording from
+where it was mentioned.
 
 ### Added
 
@@ -41,6 +43,55 @@ and a backend restart.
   - Browser test (Playwright, `npm run test:e2e`) for the timeline and map journey against a
     mocked backend: `frontend/e2e/timeline-map.spec.ts`
 
+- **DM map corrections** (`backend/app/functions/geo/map_overrides.py`, `frontend/src/views/MapEditPanel.vue`)
+  - `map_overrides.json` stores renames, merges, splits and connection edits per session;
+    a renamed place keeps its old name as an alias
+  - `POST /map/generate` rebuilds the map from the latest timeline, drops places that are no
+    longer in it and reapplies the saved corrections
+  - A place mentioned again reuses its id, so earlier visits stay on the same place
+  - Leader sidebar on `/map` to rename, merge, split (choosing which events move),
+    connect (travel or near) and disconnect places
+
+- **Leader-only editing and live map**
+  - Map generate, delete and every edit are leader-only (`403` for other players); the edit
+    panel and generate buttons are hidden from members
+  - The backend publishes `map_updated` with the new graph on the player WebSocket after
+    `POST /map/generate`, `DELETE /map` and every edit; the frontend keeps the socket open on every page
+    (`frontend/src/composables/usePlayerPresence.ts`), so Map and Timeline update without a refresh
+
+- **Generate controls** (`MapView.vue`, `TimelineView.vue`)
+  - Generate Events on the map page and Generate Map (leader only) on the timeline page, so both
+    actions are on one screen
+  - The button reads "Regenerate map" once the map has places
+  - "Map API unavailable" is shown once, and only when the API is really down; the map store
+    tracks this in `apiStatus`
+
+- **Spatial relationships** (`backend/app/functions/geo/spatial_relations.py`)
+  - Map edges can be `near`, `inside`, `north_of` or `east_of` besides travel; "south of" and
+    "west of" are stored as the reversed edge
+  - Phrases such as "Oakwood lies north of Silver Lake" or "the cellar inside the Keep" are read
+    from the transcript and saved as typed edges with the transcript times they came from
+  - Leader panel (`frontend/src/components/MapRelationshipTagger.vue`) to tag or remove a
+    relationship on the transcript line where it was said; tags are saved in
+    `map_overrides.json` and survive regenerating
+  - `relationshipLayout` (`frontend/src/utils/mapLayout.ts`) lays the map out from these
+    relationships, deterministic and without overlaps; maps without relationships keep the
+    journey layout
+
+- **Map-to-recording link**
+  - Clicking a place plays the session recording from its first mention; the sidebar lists every
+    mention (canonical name or alias)
+  - Playback store (`frontend/src/stores/playback.ts`) keeps the audio sent for transcription in
+    the browser and turns a session time into a clip and offset
+
+- **Tests**
+  - Backend: map overrides, regenerate, every edit endpoint, split ids after a merge, leader-only
+    access, inactive leaders, `map_updated` broadcasts, typed edges, spatial relations,
+    relationship tags, mentions, session clock and `audio_offset`, and that regenerating events
+    and the map never runs Whisper
+  - Frontend: map store `apiStatus`, MapView and TimelineView generate buttons,
+    relationship layout and playback store
+
 ### Added (API)
 
 - `GET /session/current`: key and save state of the session the backend is running. Clients
@@ -48,6 +99,12 @@ and a backend restart.
 - `POST /session/new`: start a new, empty session; the previous one keeps its data
 - `POST /llm/run` accepts an optional `session_id`; answers only use that session's transcript
 - Saved session files carry a `session_uid`
+- `GET /map/locations/{id}/mentions`: transcript moments that name a place
+- `GET /map/transcript`: transcript lines with the places each line names
+- `POST /map/overrides/rename`, `/merge`, `/split`, `/connect`, `/disconnect`: DM corrections
+- `POST /map/relationships`, `DELETE /map/relationships`: tag or remove a spatial relationship
+- `POST /processAudioData/transcribeAudioFile` returns `audio_offset`, where the chunk starts
+  on the session clock
 
 ### Changed
 
@@ -62,6 +119,16 @@ and a backend restart.
 - `GET /exportImport/getCampaigns` and `getSessions` ignore hidden folders
 - `frontend/src/views/HomeView/HomeHeader.vue` sends the current session key when saving
 - `.github/workflows/ci.yml` runs the frontend unit tests (Vitest) again
+- **Transcript times use one clock per session.** Each chunk is placed after the audio
+  already received and the voiceprint intro is removed, so a transcript time points to the
+  right moment in the recording
+- **Generate Events reads saved data.** It uses the saved transcript instead of running
+  Whisper again, reuses the entities saved during embedding (one LLM call less per chunk)
+  and rebuilds the saved map afterwards
+- Login finds returning players by player id instead of name, so leaders and members can
+  rejoin with their existing records
+- An inactive leader (left Home but not kicked) can still edit the map. Map writes send the
+  leader id as `X-Player-Id` and `actor_id`, trimmed before the check (fixes Safari)
 - Formatting only: `process_audio_data.py`, `timeline_store.py` and `transcribe_audio.py`
   now pass `ruff format --check`
 
@@ -113,12 +180,24 @@ and a backend restart.
   - Still deliberately open: reading another session's timeline or map over HTTP is not
     refused, only writing is
 
+- **Map edits need the active session.** The override and relationship endpoints accepted any
+  session key, so a stale tab could change a session the backend is not running. They now
+  answer `409 Conflict` like `POST /map/generate`
+- **DM corrections are kept when a session is saved.** Saving moves the session from its draft
+  key to `campaign/session`; the map corrections now move with it instead of staying behind
+- Transcription uploads use the resolved session id again (a rebase left an undefined name
+  that made every upload fail)
+- The session registry file path is read from settings on each access, so test runs no longer
+  write `backend/data/sessions.json` into the repository
+- A split place no longer reuses an id from a merge, so it is not merged back into the original
+
 ### Technical Notes
 
 - Timeline, map and transcript are still held in memory while a session is running; they
   are written to disk when the session is saved.
-- Segment times in `transcript.json` are relative to the uploaded audio chunk, as produced
-  by transcription today. A session-wide clock is planned for a later part of this release.
+- Segment times in `transcript.json` are on one clock per session (see Changed).
+- The backend does not keep audio. Jumping to a mention works only for audio held by the
+  browser tab that recorded or uploaded it.
 
 ## v0.0.1 — 2026-07-09
 

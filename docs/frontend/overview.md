@@ -23,7 +23,9 @@ frontend/src/
 ├── App.vue                 # Root component
 ├── api/                    # Backend API layer
 │   ├── backendConfigAPI.ts
+│   ├── mapAPI.ts
 │   ├── playersAPI.ts
+│   ├── sessionAPI.ts
 │   └── timelineAPI.ts
 ├── assets/                 # CSS and static assets
 │   ├── base.css
@@ -31,22 +33,33 @@ frontend/src/
 │   └── styles.css
 ├── components/             # Shared/reusable components
 │   ├── HelloWorld.vue
+│   ├── MapRelationshipTagger.vue  # Leader panel to tag spatial relationships
 │   ├── TheWelcome.vue
 │   └── icons/
+├── composables/            # Shared composition functions
+│   └── usePlayerPresence.ts  # Player WebSocket for the whole logged-in session
 ├── config/                 # App configuration
 │   └── config.ts
 ├── router/                 # Vue Router configuration
 │   └── index.ts
 ├── stores/                 # Pinia stores
 │   ├── backendConfig.ts
+│   ├── map.ts
+│   ├── playback.ts
 │   ├── recorder.ts
 │   ├── session.ts
 │   └── timeline.ts
+├── utils/                  # Pure helpers
+│   ├── mapFromTimeline.ts  # Map fallback built from timeline events
+│   ├── mapLayout.ts        # Journey and relationship-aware map layouts
+│   └── sessionId.ts
 └── views/                  # Page components
     ├── HomeView/           # Main dashboard (9 sub-components)
     ├── AboutView.vue
     ├── ConfigView.vue
     ├── LoginView.vue
+    ├── MapEditPanel.vue    # Leader-only map corrections
+    ├── MapView.vue         # Geographic map
     ├── RulebookView.vue
     └── TimelineView.vue
 ```

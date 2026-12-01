@@ -1,5 +1,125 @@
 # Changelog
 
+## v0.4.0 — unreleased (Release 4, in progress)
+
+### Overview
+
+Release 4 continues the Geographic Mapping feature. This first part makes a session's
+transcript, timeline and map part of a saved session, so they survive saving, loading
+and a backend restart.
+
+### Added
+
+- **Session files** (`backend/app/functions/export_import/session_files.py`)
+  - A saved session folder now also contains `transcript.json`, `timeline.json` and `map.json`
+  - `transcript.json` holds `start`, `end`, `text` and `speaker` for each transcribed segment
+  - `timeline.json` holds the timeline events; `map.json` holds the map locations and edges
+  - Sessions saved before v0.4 still load; the missing files count as empty
+
+- **Transcript store** (`backend/app/domain/transcript_store.py`)
+  - In-memory, per-session list of transcribed segments, filled during transcription
+
+- **Session re-keying** (`timeline_store.py`, `map_store.py`, `transcript_store.py`)
+  - `rename_session` moves a session's data from the `unsaved` key to `campaign/session`
+    when it is saved, so the timeline and map no longer look empty after saving
+
+- **Backend tests** (`backend/tests/`, run with `python -m pytest tests/ -v`)
+  - `test_session_files.py`: session files round trip, all-or-nothing save, older saves,
+    malformed files, re-keying
+  - `test_export_import_router.py`: export, import and campaign listing over HTTP
+  - `test_timeline_router.py`, `test_process_audio_router.py`: timeline and audio upload
+    endpoints over HTTP
+  - `test_recording_to_saved_session.py`: end-to-end flow from audio upload to timeline, map,
+    save, restart and load, with the speech models and the LLM replaced by fakes
+  - `test_event_extraction_llm.py`: event extraction with a faked Ollama reply
+  - `test_session_stores.py`: timeline, transcript and map stores
+  - `test_known_bugs.py`: expected-failure tests for open bugs B1, B3 and B9 of the roadmap
+
+- **Frontend tests**
+  - Unit tests (Vitest, `npm run test:unit -- --run`) for the session key, the map and timeline
+    API clients, the map, timeline and session stores, and `mapFromTimeline`
+  - Browser test (Playwright, `npm run test:e2e`) for the timeline and map journey against a
+    mocked backend: `frontend/e2e/timeline-map.spec.ts`
+
+### Added (API)
+
+- `GET /session/current`: key and save state of the session the backend is running. Clients
+  send this key with every timeline, map, transcription and question request
+- `POST /session/new`: start a new, empty session; the previous one keeps its data
+- `POST /llm/run` accepts an optional `session_id`; answers only use that session's transcript
+- Saved session files carry a `session_uid`
+
+### Changed
+
+- `POST /exportImport/export`
+  - Accepts an optional `source_session_id` (the key the transcript, timeline and map are
+    currently stored under; defaults to the active session)
+  - The save is all-or-nothing: everything is written to a hidden staging folder and moved
+    into place only when every part succeeded. A failed save leaves an older save untouched
+    and returns an error
+- `POST /exportImport/import` validates the three session files before changing anything,
+  then loads them under the `campaign/session` key
+- `GET /exportImport/getCampaigns` and `getSessions` ignore hidden folders
+- `frontend/src/views/HomeView/HomeHeader.vue` sends the current session key when saving
+- `.github/workflows/ci.yml` runs the frontend unit tests (Vitest) again
+- Formatting only: `process_audio_data.py`, `timeline_store.py` and `transcribe_audio.py`
+  now pass `ruff format --check`
+
+### Fixed
+
+- **Sessions no longer share data.** A new game showed the transcript, timeline and map of
+  earlier games, for two reasons that are both fixed:
+  - Every unsaved game used the same session key (`unsaved`), so their events, map and
+    transcript were appended to one shared in-memory bucket. The backend now owns one active
+    session with a unique key (`draft-<random>` until saved, `campaign/session` afterwards).
+    A new key is created when the backend starts, when a new leader joins and when a saved
+    session is loaded. The legacy key `unsaved` now means "the active session"
+  - Transcript chunks in ChromaDB carried no session (`session_id: 'none'`), so "Generate
+    Events" and the question box read the recordings of every game. Chunks are now tagged with
+    a permanent session uid, and `POST /timeline/generate`, `embedding_search` and
+    `get_all_transcription_documents` are restricted to one session
+  - No stored data is deleted. Untagged chunks from older versions stay in the database and
+    are simply never matched. When a session saved by an older version is loaded, the untagged
+    chunks in its own database copy are assigned to it
+- The frontend takes its session key from the backend (`GET /session/current`) instead of
+  computing `unsaved`, and the timeline and map stores drop their data as soon as the session
+  changes, so a previous session is never shown
+- `TimelineEvent.timestamp` defaulted to an empty string, which made `GET /timeline/events`
+  fail with a server error for any event created without a timestamp. It now defaults to `0.0`
+
+- **Session isolation, round two.** An independent review of Release 4 found six ways two
+  sessions could still mix. Each is fixed and each has a regression test that fails without
+  the fix (`backend/tests/test_session_isolation.py`):
+  - Any client could write into any session by sending its key, so a browser tab left open on
+    the previous game kept recording into it. Recording, `POST /timeline/generate`,
+    `POST /map/generate`, clearing or deleting events, deleting the map and `POST
+    /exportImport/export` now answer `409 Conflict` unless the key is the session the backend
+    is running (`backend/app/api/session_guard.py`). The recorder shows that message at once
+    instead of failing silently
+  - Loading a session saved before Release 4 claimed *every* untagged chunk in the restored
+    database, including other campaigns' recordings. Only the chunks whose text is in that
+    session's own `transcript.json` are adopted now (`retag_transcriptions`, which replaces
+    `adopt_legacy_transcriptions`)
+  - "Delete transcriptions" on the Configuration page emptied every campaign at once, and
+    "Clear chat" cleared every session's conversation. Both are limited to the running session
+  - Session uids were held in memory only, so a restart gave every saved session a new uid and
+    orphaned its recordings in ChromaDB. They are persisted in `backend/data/sessions.json`
+    (git-ignored) and read back on startup
+  - Saving one game under two names gave both saves the same uid, so each showed the other's
+    transcript. A uid that already belongs to another session is replaced by a fresh one, and
+    the session's own chunks are re-tagged to it
+  - Chat history was kept per player only, so questions and answers followed a player from one
+    campaign into the next. It is now kept per session and player
+  - Still deliberately open: reading another session's timeline or map over HTTP is not
+    refused, only writing is
+
+### Technical Notes
+
+- Timeline, map and transcript are still held in memory while a session is running; they
+  are written to disk when the session is saved.
+- Segment times in `transcript.json` are relative to the uploaded audio chunk, as produced
+  by transcription today. A session-wide clock is planned for a later part of this release.
+
 ## v0.0.1 — 2026-07-09
 
 ### Overview

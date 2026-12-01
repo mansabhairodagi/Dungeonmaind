@@ -7,6 +7,7 @@
 **/.env.txt
 
 **/backend/data/chroma_db/
+**/backend/data/sessions.json
 **/backend/data/SavedSessions/
 
 # mkdocs build output

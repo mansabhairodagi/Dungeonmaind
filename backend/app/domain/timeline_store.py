@@ -28,7 +28,6 @@ class TimelineStore:
             A 12-character hex string.
         """
         return uuid4().hex[:12]
-        return uuid4().hex[:12]
 
     async def add_event(self, event: TimelineEvent) -> TimelineEvent:
         """Add a single event to the store.
@@ -118,6 +117,51 @@ class TimelineStore:
             if event_id in session_events:
                 session_events.remove(event_id)
             return True
+
+    async def replace_session(
+        self, session_id: str, events: list[TimelineEvent]
+    ) -> list[TimelineEvent]:
+        """Replace every event for one session with the given list.
+
+        Args:
+            session_id: The session identifier.
+            events: Events that should exist for this session after the call.
+
+        Returns:
+            The stored events.
+        """
+        await self.clear_session(session_id)
+        for event in events:
+            event.session_id = session_id
+        if not events:
+            return []
+        return await self.add_events(events)
+
+    async def rename_session(self, old_session_id: str, new_session_id: str) -> int:
+        """Move every event of one session to a new session ID.
+
+        Events already stored under the new ID are replaced. Does nothing
+        when both IDs are equal.
+
+        Args:
+            old_session_id: The session identifier the events are stored under.
+            new_session_id: The session identifier they should be stored under.
+
+        Returns:
+            The number of events moved.
+        """
+        if old_session_id == new_session_id:
+            return 0
+        async with self._lock:
+            for stale_id in self._by_session.pop(new_session_id, []):
+                self._events.pop(stale_id, None)
+            event_ids = self._by_session.pop(old_session_id, [])
+            for event_id in event_ids:
+                event = self._events.get(event_id)
+                if event is not None:
+                    event.session_id = new_session_id
+            self._by_session[new_session_id] = event_ids
+            return len(event_ids)
 
     async def clear_session(self, session_id: str = 'default') -> int:
         """Clear all events for a session.

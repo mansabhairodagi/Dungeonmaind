@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, type Ref } from 'vue'
+import { usePlaybackStore } from '@/stores/playback'
 import { useSessionStore } from '@/stores/session'
 import { SERVER_CONFIG } from '@/config/config'
 
@@ -28,6 +29,12 @@ export const useRecorderStore = defineStore('recorder', () => {
   const canExportSession = ref<boolean>(false)
 
   let cleanupDone = false
+  // Records the whole session without rotating, so the map can seek in it.
+  let playbackRecorder: MediaRecorder | null = null
+  let playbackClipIndex: number | null = null
+  let playbackStartedAt = 0
+  // When the transcription recorder last (re)started, i.e. where the next chunk begins.
+  let chunkStartedAt = 0
 
   /**
    * Resolve the backend base URL from the session store or fallback config.
@@ -138,12 +145,73 @@ export const useRecorderStore = defineStore('recorder', () => {
     } catch (err) {
       console.warn('Recorder shutdown error (stop):', err)
     }
+    stopPlaybackRecorder()
     try {
       audioStream.value?.getTracks().forEach((t) => t.stop())
     } catch (err) {
       console.warn('Recorder shutdown error (tracks):', err)
     }
     stopTimer()
+  }
+
+  /**
+   * Record the same stream in one piece for playback on the map.
+   *
+   * The transcription recorder restarts every 30 seconds, and its pieces cannot
+   * be joined into one seekable file. This second recorder never restarts. Its
+   * clip is anchored on the session clock by the first chunk the backend
+   * answers (see {@link anchorPlaybackClip}) and gets its audio when recording
+   * stops.
+   * @param stream - The microphone stream being recorded.
+   * @param mimeType - The audio format the transcription recorder uses.
+   */
+  function startPlaybackRecorder(stream: MediaStream, mimeType: string) {
+    const playback = usePlaybackStore()
+    const clipIndex = playback.addClip(useSessionStore().sessionId)
+    const chunks: Blob[] = []
+    const startedAt = Date.now()
+    playbackClipIndex = clipIndex
+    playbackStartedAt = startedAt
+    try {
+      playbackRecorder = new MediaRecorder(stream, { mimeType })
+    } catch (err) {
+      console.warn('Playback recording unavailable:', err)
+      playbackRecorder = null
+      return
+    }
+    playbackRecorder.ondataavailable = (e) => {
+      if (e.data.size > 0) chunks.push(e.data)
+    }
+    playbackRecorder.onstop = () => {
+      playback.updateClip(clipIndex, {
+        url: URL.createObjectURL(new Blob(chunks, { type: mimeType })),
+        seconds: (Date.now() - startedAt) / 1000,
+      })
+    }
+    playbackRecorder.start()
+  }
+
+  /**
+   * Place the playback recording on the session clock from a transcribed chunk.
+   * @param audioOffset - Where the backend put the chunk on the session clock.
+   * @param chunkStart - When the chunk started recording (ms timestamp).
+   */
+  function anchorPlaybackClip(audioOffset: number, chunkStart: number) {
+    if (playbackClipIndex === null) return
+    const playback = usePlaybackStore()
+    if (playback.clips[playbackClipIndex]?.start != null) return
+    const intoRecording = Math.max(0, (chunkStart - playbackStartedAt) / 1000)
+    playback.updateClip(playbackClipIndex, { start: Math.max(0, audioOffset - intoRecording) })
+  }
+
+  /** Finish the playback recording started by {@link startPlaybackRecorder}. */
+  function stopPlaybackRecorder() {
+    try {
+      if (playbackRecorder && playbackRecorder.state !== 'inactive') playbackRecorder.stop()
+    } catch (err) {
+      console.warn('Failed to stop playback recorder:', err)
+    }
+    playbackRecorder = null
   }
 
   /**
@@ -174,6 +242,7 @@ export const useRecorderStore = defineStore('recorder', () => {
       }
 
       mediaRecorder.value = new MediaRecorder(stream, { mimeType })
+      startPlaybackRecorder(stream, mimeType)
 
       mediaRecorder.value.ondataavailable = (e) => {
         if (e.data.size > 0) audioChunks.value.push(e.data)
@@ -185,13 +254,15 @@ export const useRecorderStore = defineStore('recorder', () => {
         const chunks = audioChunks.value
         audioChunks.value = []
 
+        const chunkStart = chunkStartedAt
         queueMicrotask(async () => {
           if (chunks.length > 0) {
             const last = new Blob(chunks, { type: mediaRecorder.value?.mimeType })
-            void sendAudioChunk(last, isFinalStop.value)
+            void sendAudioChunk(last, isFinalStop.value, chunkStart)
           }
 
           if (isFinalStop.value) {
+            stopPlaybackRecorder()
             try {
               audioStream.value?.getTracks().forEach((t) => t.stop())
             } catch (err) {
@@ -205,11 +276,13 @@ export const useRecorderStore = defineStore('recorder', () => {
               recordingDuration.value = Date.now() - recordingStartTime.value
             }
           } else {
+            chunkStartedAt = Date.now()
             mediaRecorder.value?.start()
           }
         })
       }
 
+      chunkStartedAt = Date.now()
       mediaRecorder.value.start()
       isRecording.value = true
 
@@ -301,11 +374,13 @@ export const useRecorderStore = defineStore('recorder', () => {
    * Upload an audio chunk to the backend for transcription.
    * @param chunk - The audio blob to send.
    * @param isFinalSegment - Whether this is the last chunk (triggers transcription status).
+   * @param chunkStart - When the chunk started recording, to place the playback audio.
    */
-  async function sendAudioChunk(chunk: Blob, isFinalSegment = false) {
+  async function sendAudioChunk(chunk: Blob, isFinalSegment = false, chunkStart?: number) {
     const form = new FormData()
     const fileExtension = chunk.type.split('/')[1]?.split(';')[0] || 'ogg'
     form.append('audio', chunk, `chunk_${Date.now()}.${fileExtension}`)
+    form.append('session_id', useSessionStore().sessionId)
 
     try {
       //upload recorded audio chunks to sever for transcription
@@ -325,6 +400,13 @@ export const useRecorderStore = defineStore('recorder', () => {
           console.warn('Could not read transcription error response:', error)
         }
 
+        if (res.status === 409) {
+          // This tab is still on a session the backend is no longer running.
+          // Nothing is being recorded, so say so now instead of at the end.
+          transcriptionStatus.value = message
+          return
+        }
+
         if (isFinalSegment) {
           transcriptionStatus.value = message
           canExportSession.value = true
@@ -333,6 +415,9 @@ export const useRecorderStore = defineStore('recorder', () => {
       }
 
       const result = await res.json()
+      if (typeof result.audio_offset === 'number' && chunkStart !== undefined) {
+        anchorPlaybackClip(result.audio_offset, chunkStart)
+      }
       console.log('Chunk transcribed successfully:', result)
 
       if (isFinalSegment) {

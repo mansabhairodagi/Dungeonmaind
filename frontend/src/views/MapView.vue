@@ -3,18 +3,33 @@
  * MapView – displays a schematic campaign map built from session places.
  * Loads backend map data when available, otherwise derives nodes from timeline events.
  */
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMapStore } from '@/stores/map'
+import { usePlaybackStore } from '@/stores/playback'
+import { useSessionStore } from '@/stores/session'
 import { useTimelineStore } from '@/stores/timeline'
 import type { MapEdge, MapEdgeType } from '@/api/mapAPI'
+import { relationshipLayout } from '@/utils/mapLayout'
+import MapEditPanel from '@/views/MapEditPanel.vue'
+import MapRelationshipTagger from '@/components/MapRelationshipTagger.vue'
 
 const router = useRouter()
 const route = useRoute()
 const mapStore = useMapStore()
 const timelineStore = useTimelineStore()
+const sessionStore = useSessionStore()
+const playbackStore = usePlaybackStore()
 
 const svgRef = ref<SVGSVGElement | null>(null)
+const playerRef = ref<HTMLAudioElement | null>(null)
+const playerUrl = ref<string | null>(null)
+const playbackMessage = ref('')
+
+/** Whether this browser holds the audio of the session shown on the map. */
+const canPlay = computed(
+  () => playbackStore.hasAudio && playbackStore.sessionId === sessionStore.sessionId,
+)
 const selectedEdgeKey = ref<string | null>(null)
 
 const zoom = ref(1)
@@ -26,6 +41,7 @@ const edgeLabels: Record<MapEdgeType, string> = {
   traveled: 'Traveled',
   near: 'Near',
   north_of: 'North of',
+  east_of: 'East of',
   inside: 'Inside',
   other: 'Linked',
 }
@@ -34,41 +50,13 @@ const edgeColors: Record<MapEdgeType, string> = {
   traveled: '#b45309',
   near: '#2f6f8f',
   north_of: '#2e7d4f',
+  east_of: '#4f7d2e',
   inside: '#7b4d8e',
   other: '#8a7a4a',
 }
 
-/**
- * Sequential "journey" layout: places are laid out in visit order along a
- * serpentine path (left-to-right, then wrapping back), so the eye follows
- * Start → … → End instead of an orderless ring.
- */
-const layout = computed(() => {
-  const nodes = mapStore.nodes
-  const positions = new Map<string, { x: number; y: number }>()
-  const count = nodes.length
-  if (count === 0) return { positions, width: 800, height: 460 }
-
-  const cols = Math.min(count, count <= 3 ? count : 4)
-  const rows = Math.ceil(count / cols)
-  const cellW = 250
-  const cellH = 200
-  const padX = 130
-  const padY = 130
-
-  nodes.forEach((node, index) => {
-    const row = Math.floor(index / cols)
-    const colInRow = index % cols
-    const serpCol = row % 2 === 0 ? colInRow : cols - 1 - colInRow
-    positions.set(node.id, { x: padX + serpCol * cellW, y: padY + row * cellH })
-  })
-
-  return {
-    positions,
-    width: Math.max(padX * 2 + (cols - 1) * cellW, 520),
-    height: Math.max(padY * 2 + (rows - 1) * cellH + 40, 280),
-  }
-})
+/** Places laid out by their spatial relationships, falling back to visit order. */
+const layout = computed(() => relationshipLayout(mapStore.nodes, mapStore.edges))
 
 const nodePositions = computed(() => layout.value.positions)
 const canvasAspect = computed(() => `${layout.value.width} / ${layout.value.height}`)
@@ -205,18 +193,65 @@ function goToTimeline() {
   router.push({ name: 'timeline' })
 }
 
-async function handleSelectPlace(placeId: string) {
+/**
+ * Select a place and, when clicked directly, jump the recording to the first
+ * moment it was mentioned.
+ * @param placeId - The place node id.
+ * @param jump - Whether to seek the recording (off when selecting via a path).
+ */
+async function handleSelectPlace(placeId: string, jump = true) {
   selectedEdgeKey.value = null
   await mapStore.selectPlace(placeId)
   const node = mapStore.nodes.find((item) => item.id === placeId)
   if (node) {
     router.replace({ name: 'map', query: { place: node.label } })
   }
+  const first = mapStore.selectedMentions[0]
+  if (jump && first && canPlay.value) await jumpTo(first.start)
 }
 
 async function handleSelectEdge(edge: MapEdge, index: number) {
   selectedEdgeKey.value = edgeKey(edge, index)
-  await handleSelectPlace(edge.to)
+  await handleSelectPlace(edge.to, false)
+}
+
+/** Format seconds on the session clock as m:ss (or h:mm:ss). */
+function formatClock(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = String(total % 60).padStart(2, '0')
+  return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`
+}
+
+/**
+ * Seek the recording to a moment on the session clock and play from there.
+ * @param seconds - A transcript segment start time.
+ */
+async function jumpTo(seconds: number) {
+  const position = canPlay.value ? playbackStore.locate(seconds) : null
+  if (!position) {
+    playbackMessage.value = 'That part of the recording is not available in this browser.'
+    return
+  }
+  playbackMessage.value = ''
+  if (playerUrl.value !== position.url) {
+    playerUrl.value = position.url
+    await nextTick()
+  }
+  const player = playerRef.value
+  if (!player) return
+  if (player.readyState < HTMLMediaElement.HAVE_METADATA) {
+    await new Promise<void>((resolve) =>
+      player.addEventListener('loadedmetadata', () => resolve(), { once: true }),
+    )
+  }
+  player.currentTime = position.offset
+  try {
+    await player.play()
+  } catch {
+    // Autoplay can be blocked; the player is already at the right moment.
+  }
 }
 
 function clearSelection() {
@@ -303,9 +338,41 @@ function edgePath(fromId: string, toId: string): string {
   return `M ${from.x} ${from.y} Q ${cx} ${cy} ${to.x} ${to.y}`
 }
 
+// A map that already has places is rebuilt from the timeline, not created.
+const generateLabel = computed(() => {
+  if (mapStore.generating) return 'Generating...'
+  return mapStore.nodeCount > 0 ? 'Regenerate map' : 'Generate map'
+})
+
+// Why the last Generate Events click failed. Only that click is shown here: a failed
+// background load of the timeline would repeat the "Map API unavailable" banner.
+const generateEventsError = ref<string | null>(null)
+const errorMessage = computed(() => mapStore.error ?? generateEventsError.value)
+
+// Same two steps as the timeline page: new events first, then the map built from them.
+async function handleGenerateEvents() {
+  generateEventsError.value = null
+  const response = await timelineStore.generateEvents(sessionStore.sessionId)
+  if (!response) {
+    generateEventsError.value = timelineStore.error
+    return
+  }
+  if (sessionStore.isLeader) {
+    await mapStore.generateMap(sessionStore.sessionId)
+    fitToJourney()
+  }
+}
+
+async function handleGenerateMap() {
+  await mapStore.generateMap()
+  fitToJourney()
+}
+
 async function loadMap() {
+  // Reload the timeline when it is empty or still holds another session's events.
   const timelineReady =
-    timelineStore.events.length === 0 && !timelineStore.loading
+    timelineStore.sessionId !== sessionStore.sessionId ||
+    (timelineStore.events.length === 0 && !timelineStore.loading)
       ? timelineStore.fetchEvents()
       : Promise.resolve()
 
@@ -327,6 +394,15 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
 })
+
+// The active session changed (new game, saved, loaded): show that session only.
+watch(
+  () => sessionStore.sessionId,
+  () => {
+    selectedEdgeKey.value = null
+    void loadMap()
+  },
+)
 
 watch(
   () => route.query.place,
@@ -366,25 +442,47 @@ watch(
           >
             Clear selection
           </button>
-          <button class="btn btn-primary" :disabled="mapStore.loading" @click="loadMap">
+          <button
+            class="btn btn-secondary"
+            :disabled="timelineStore.generating || mapStore.generating"
+            @click="handleGenerateEvents"
+          >
+            {{ timelineStore.generating ? 'Generating...' : 'Generate Events' }}
+          </button>
+          <button
+            v-if="sessionStore.isLeader"
+            class="btn btn-primary"
+            :disabled="mapStore.loading || mapStore.generating"
+            @click="handleGenerateMap"
+          >
+            {{ generateLabel }}
+          </button>
+          <button class="btn btn-secondary" :disabled="mapStore.loading" @click="loadMap">
             {{ mapStore.loading ? 'Loading...' : 'Refresh Map' }}
           </button>
         </div>
       </header>
 
-      <p v-if="mapStore.dataSource === 'timeline'" class="info-banner">
-        Showing places from timeline events until the map API is available.
+      <p
+        v-if="mapStore.dataSource === 'timeline' && mapStore.apiStatus === 'down'"
+        class="info-banner"
+      >
+        {{
+          mapStore.nodeCount > 0
+            ? 'Map API unavailable. Showing places inferred from timeline events.'
+            : 'Map API unavailable. There are no places in the timeline to show yet.'
+        }}
       </p>
 
-      <div v-if="mapStore.error" class="error-banner">
-        {{ mapStore.error }}
+      <div v-if="errorMessage" class="error-banner">
+        {{ errorMessage }}
       </div>
 
       <div v-if="mapStore.loading" class="loading">Loading map...</div>
 
       <div v-else-if="mapStore.nodeCount === 0" class="empty-state">
         <p>No places on the map yet.</p>
-        <p>Record and transcribe a session, generate timeline events, then refresh this map.</p>
+        <p>Record and transcribe a session, generate timeline events, then generate this map.</p>
         <button class="btn btn-primary" @click="goToTimeline">Go to Timeline</button>
       </div>
 
@@ -585,6 +683,13 @@ watch(
               </p>
             </div>
 
+            <MapEditPanel />
+
+            <MapRelationshipTagger
+              v-if="sessionStore.isLeader && mapStore.dataSource === 'api'"
+              :place-id="mapStore.selectedNode.id"
+            />
+
             <div v-if="selectedEdge" class="link-card">
               <p class="sidebar-eyebrow">Selected path</p>
               <p>
@@ -599,6 +704,37 @@ watch(
                 <li v-for="link in selectedLinks" :key="link.key">
                   <button type="button" class="link-chip" @click="handleSelectPlace(link.otherId)">
                     {{ link.label }} {{ link.direction }} {{ truncateLabel(link.otherLabel, 20) }}
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            <div v-if="mapStore.selectedMentions.length" class="mentions-block">
+              <p class="sidebar-eyebrow">Mentioned in the recording</p>
+              <audio
+                v-show="canPlay"
+                ref="playerRef"
+                class="mention-player"
+                controls
+                preload="metadata"
+                :src="playerUrl ?? undefined"
+              ></audio>
+              <p v-if="!canPlay" class="sidebar-note">
+                The recording is only kept in the browser tab that recorded or uploaded it, so it
+                can't be played here.
+              </p>
+              <p v-else-if="playbackMessage" class="sidebar-note">{{ playbackMessage }}</p>
+              <ul class="link-list">
+                <li v-for="mention in mapStore.selectedMentions" :key="mention.start">
+                  <button
+                    type="button"
+                    class="link-chip mention-chip"
+                    :disabled="!canPlay"
+                    :title="mention.text"
+                    @click="jumpTo(mention.start)"
+                  >
+                    <span class="mention-time">{{ formatClock(mention.start) }}</span>
+                    {{ truncateLabel(mention.text, 60) }}
                   </button>
                 </li>
               </ul>
@@ -1039,6 +1175,32 @@ watch(
 
 .link-chip:hover {
   background: rgba(243, 156, 18, 0.18);
+}
+
+.mentions-block {
+  margin-bottom: 0.85rem;
+}
+
+.mention-player {
+  width: 100%;
+  margin-top: 0.4rem;
+}
+
+.mention-chip:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.mention-time {
+  font-weight: 700;
+  margin-right: 0.35rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-note {
+  margin: 0.4rem 0;
+  font-size: 0.8rem;
+  color: #4c3e06;
 }
 
 .event-list {

@@ -32,6 +32,7 @@ from app.base_models.schemas import (
 from app.core.bus import bus
 from app.domain.models import Player as DomainPlayer
 from app.domain.models import Voiceprint
+from app.domain.session_state import session_registry
 from app.domain.store import store
 
 router = APIRouter()
@@ -167,6 +168,14 @@ async def join(payload: PlayerIn, request: Request) -> PlayerOut:
         code = status.HTTP_409_CONFLICT if conflict else status.HTTP_400_BAD_REQUEST
         raise HTTPException(status_code=code, detail=detail)
 
+    if player.role == Role.leader:
+        # A newly created leader opens a new game: give it its own session so it
+        # cannot see or extend the transcript, timeline or map of an earlier one.
+        session_registry.start_new()
+        await bus.publish(
+            {'type': 'session_changed', 'session_id': session_registry.active_session_id}
+        )
+
     out = player_to_out(player, request)
     await bus.publish({'type': 'join', 'player': out.model_dump()})
     return out
@@ -191,7 +200,11 @@ async def _require_leader(
     actor_id: UUID | None = Query(None, alias='actor_id'),
     x_player_id: str | None = Header(default=None, alias='X-Player-Id'),
 ):
-    """Dependency that ensures the requester is an active leader.
+    """Dependency that ensures the requester is the group's leader.
+
+    Presence is separate from the role check: leaving Home closes the
+    presence WebSocket and marks the leader inactive, but they are still
+    the leader and may edit the map from /map or /timeline.
 
     Args:
         actor_id: Optional query parameter for the actor's UUID.
@@ -201,7 +214,7 @@ async def _require_leader(
         The leader Player object.
 
     Raises:
-        HTTPException 403: If no active leader is found.
+        HTTPException 403: If the caller is not the leader (or was kicked).
     """
     candidate_ids: list[UUID] = []
 
@@ -209,13 +222,13 @@ async def _require_leader(
         candidate_ids.append(actor_id)
     if x_player_id:
         with contextlib.suppress(ValueError):
-            candidate_ids.append(UUID(x_player_id))
+            candidate_ids.append(UUID(x_player_id.strip()))
 
     players = await _get_all_players()
 
     for cid in candidate_ids:
         for p in players:
-            if p.id == cid and p.status == PlayerStatus.active and p.role == Role.leader:
+            if p.id == cid and p.role == Role.leader and p.status != PlayerStatus.kicked:
                 return p
 
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Leader permissions required')

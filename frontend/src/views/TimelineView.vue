@@ -6,6 +6,7 @@
  */
 import { onMounted, ref, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useMapStore } from '@/stores/map'
 import { useTimelineStore } from '@/stores/timeline'
 import { useSessionStore } from '@/stores/session'
 import type { TimelineEventOut } from '@/api/timelineAPI'
@@ -13,6 +14,7 @@ import type { TimelineEventOut } from '@/api/timelineAPI'
 const router = useRouter()
 const route = useRoute()
 const timelineStore = useTimelineStore()
+const mapStore = useMapStore()
 const sessionStore = useSessionStore()
 
 const selectedEvent = ref<TimelineEventOut | null>(null)
@@ -95,7 +97,18 @@ function closeDetail() {
 }
 
 async function handleGenerate() {
-  await timelineStore.generateEvents()
+  const response = await timelineStore.generateEvents(sessionStore.sessionId)
+  if (!response) return
+  if (sessionStore.isLeader) {
+    await mapStore.generateMap(sessionStore.sessionId)
+  }
+}
+
+// Generate Map can fail too, so the banner shows the problem from either store.
+const errorMessage = computed(() => timelineStore.error ?? mapStore.error)
+
+async function handleGenerateMap() {
+  await mapStore.generateMap(sessionStore.sessionId)
 }
 
 async function handleClear() {
@@ -152,6 +165,15 @@ onMounted(async () => {
   await openEventFromQuery()
 })
 
+// The active session changed (new game, saved, loaded): show that session only.
+watch(
+  () => sessionStore.sessionId,
+  async () => {
+    closeDetail()
+    await timelineStore.fetchEvents()
+  },
+)
+
 watch(
   () => route.query.event,
   async () => {
@@ -180,6 +202,16 @@ watch(
             {{ timelineStore.generating ? 'Generating...' : 'Generate Events' }}
           </button>
           <button
+            v-if="sessionStore.isLeader"
+            class="btn btn-secondary"
+            :disabled="
+              timelineStore.events.length === 0 || timelineStore.generating || mapStore.generating
+            "
+            @click="handleGenerateMap"
+          >
+            {{ mapStore.generating ? 'Generating...' : 'Generate Map' }}
+          </button>
+          <button
             class="btn btn-danger"
             :disabled="timelineStore.events.length === 0"
             @click="handleClear"
@@ -189,8 +221,8 @@ watch(
         </div>
       </header>
 
-      <div v-if="timelineStore.error" class="error-banner">
-        {{ timelineStore.error }}
+      <div v-if="errorMessage" class="error-banner">
+        {{ errorMessage }}
       </div>
 
       <div v-if="timelineStore.loading" class="loading">Loading events...</div>
@@ -436,6 +468,23 @@ watch(
 }
 
 .btn-primary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Quieter than the primary action, so "Generate Map" does not compete with "Generate Events". */
+.btn-secondary {
+  background-color: rgba(57, 36, 1, 0.14);
+  border-color: rgba(57, 36, 1, 0.3);
+  color: #392401;
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background-color: rgba(57, 36, 1, 0.24);
+  transform: translateY(-1px);
+}
+
+.btn-secondary:disabled {
   opacity: 0.6;
   cursor: not-allowed;
 }

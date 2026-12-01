@@ -14,16 +14,24 @@ import os
 os.environ['TORCH_FORCE_WEIGHTS_ONLY_LOAD'] = '0'
 
 import tempfile
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from langchain_core.documents import Document
+
 from app.core.config import settings
 from app.domain.store import store
 from app.domain.timeline_store import timeline_store
+from app.domain.transcript_store import TranscriptSegment, transcript_store
 from app.functions.embedding.embedding_model import embedd_transcriptions
-from app.functions.llm.event_extractor import extract_events_from_transcriptions
+from app.functions.geo.build_map import generate_map
+from app.functions.llm.event_extractor import (
+    entities_from_metadata,
+    extract_events_from_transcriptions,
+)
 
 torch: Any = None
 whisperx: Any = None
@@ -104,8 +112,17 @@ def load_transcription_model() -> object:
 
 
 def reload_transcription_model():
-    """Reload the transcription model (used when model setting changes)."""
+    """Reload the transcription model (used when model setting changes).
+
+    Does nothing when no model has been loaded yet: WhisperX is imported on the
+    first transcription, and that first load already uses the new setting.
+    Without this guard, changing the model before any recording raised
+    ``AttributeError: 'NoneType' object has no attribute 'load_model'``.
+    """
     global transcription_model
+    if transcription_model is None:
+        return
+    load_audio_dependencies()
     transcription_model = load_transcription_model()
 
 
@@ -151,9 +168,104 @@ def ensure_transcription_models_loaded() -> None:
         print('Transcription model loaded (diarization disabled).')
 
 
+# whisperx.load_audio always resamples to 16 kHz mono.
+_WHISPER_SAMPLE_RATE = 16000
+
+
+@dataclass
+class TranscribedChunk:
+    """One transcribed audio chunk.
+
+    Attributes:
+        segments: Transcribed segments, with times on the session clock.
+        audio_offset: Seconds into the session recording where this chunk
+            starts. Lets the frontend line its copy of the audio up with
+            transcript times.
+    """
+
+    segments: list
+    audio_offset: float
+
+
+def _shift_segments(segments: list, seconds: float) -> None:
+    """Move segment and word times by ``seconds``, in place.
+
+    Puts a chunk's times on the session clock, so a segment start points
+    at the same moment in the session's full recording. Times are rounded
+    to milliseconds.
+    """
+    for seg in segments:
+        for item in [seg, *(seg.get('words') or [])]:
+            for key in ('start', 'end'):
+                if key in item:
+                    item[key] = round(float(item[key]) + seconds, 3)
+
+
+async def _store_transcript(segments: list, session_id: str) -> None:
+    """Keep the transcribed segments for this session so they are saved as transcript.json."""
+    stored = []
+    for seg in segments:
+        text = seg.get('text', '').strip()
+        if not text:
+            continue
+        start = float(seg.get('start', 0.0))
+        stored.append(
+            TranscriptSegment(
+                start=start,
+                end=float(seg.get('end', start)),
+                text=text,
+                speaker=str(seg.get('speaker') or 'unknown'),
+            )
+        )
+    if stored:
+        await transcript_store.add_segments(session_id, stored)
+
+
+async def _store_timeline_and_map(
+    texts: list[str],
+    speakers: list[str],
+    start_times: list[float],
+    session_id: str,
+    saved_chunks: list[Document] | None = None,
+) -> None:
+    """Extract timeline events for this session and refresh its map.
+
+    Args:
+        texts: Transcribed text of each chunk.
+        speakers: Speaker of each chunk.
+        start_times: Start time of each chunk in seconds.
+        session_id: Session the chunks belong to.
+        saved_chunks: The chunks as saved in the database. Their entities were
+            already extracted at that point, so they are reused instead of
+            extracted again.
+
+    Map generation failures are logged and ignored so transcription still returns.
+    """
+    saved_entities = (
+        [entities_from_metadata(chunk.metadata) for chunk in saved_chunks]
+        if saved_chunks is not None
+        else None
+    )
+    events = extract_events_from_transcriptions(
+        texts=texts,
+        speakers=speakers,
+        timestamps=start_times,
+        session_id=session_id,
+        entities=saved_entities,
+    )
+    if not events:
+        return
+    await timeline_store.add_events(events)
+    print(f'Generated {len(events)} timeline events from transcription.')
+    try:
+        await generate_map(session_id)
+    except Exception as exc:
+        print(f'Warning: map generation failed for session {session_id}: {exc}')
+
+
 async def _transcribe_raw_session_audio(
-    audio_bytes: bytes, file_extension: str, batch_size: int
-) -> list:
+    audio_bytes: bytes, file_extension: str, batch_size: int, session_id: str = 'unsaved'
+) -> TranscribedChunk:
     """Transcribe the uploaded session audio without pydub voiceprint prep."""
     temp_audio_dir = Path(settings.backend_root_path) / 'data' / 'tmp_audio'
     temp_audio_dir.mkdir(parents=True, exist_ok=True)
@@ -175,6 +287,14 @@ async def _transcribe_raw_session_audio(
                 'WhisperX could not find ffmpeg/ffprobe or the temporary audio file while loading audio. '
                 f'Temporary audio path was {temp_audio_path}.'
             ) from e
+
+        # Claim this chunk's place on the session clock before transcribing, so
+        # chunks keep their arrival order and a failed chunk still takes its time.
+        offset = None
+        if hasattr(audio, 'shape'):
+            offset = await transcript_store.reserve_audio_span(
+                session_id, len(audio) / _WHISPER_SAMPLE_RATE
+            )
 
         result = transcription_model.transcribe(audio, batch_size=batch_size)
         language_code = result['language']
@@ -206,6 +326,13 @@ async def _transcribe_raw_session_audio(
             print(f'[{seg["start"]:.2f}s - {seg["end"]:.2f}s] {seg["speaker"]}: {seg["text"]}')
 
         filtered_segments = result_aligned.get('segments', [])
+        if offset is None:
+            # Length unknown up front: the chunk lasts at least until its last segment.
+            chunk_seconds = max(
+                (float(seg.get('end', 0.0)) for seg in filtered_segments), default=0.0
+            )
+            offset = await transcript_store.reserve_audio_span(session_id, chunk_seconds)
+        _shift_segments(filtered_segments, offset)
         texts = []
         speakers = []
         start_times = []
@@ -219,16 +346,16 @@ async def _transcribe_raw_session_audio(
             start_times.append(float(seg.get('start', 0.0)))
 
         if texts:
-            embedd_transcriptions(embedding_text=texts, speakers=speakers, timestamps=start_times)
-
-            events = extract_events_from_transcriptions(
-                texts=texts, speakers=speakers, timestamps=start_times
+            await _store_transcript(filtered_segments, session_id)
+            saved_chunks = embedd_transcriptions(
+                embedding_text=texts,
+                speakers=speakers,
+                timestamps=start_times,
+                session_id=session_id,
             )
-            if events:
-                await timeline_store.add_events(events)
-                print(f'Generated {len(events)} timeline events from transcription.')
+            await _store_timeline_and_map(texts, speakers, start_times, session_id, saved_chunks)
 
-        return filtered_segments
+        return TranscribedChunk(filtered_segments, offset)
     finally:
         try:
             temp_audio_path.unlink(missing_ok=True)
@@ -239,8 +366,29 @@ async def _transcribe_raw_session_audio(
 
 
 async def transcribe_audio(
-    audio_bytes: bytes, content_type: str, batch_size: int = 16
+    audio_bytes: bytes, content_type: str, batch_size: int = 16, session_id: str = 'unsaved'
 ) -> list | None:
+    """Transcribe audio bytes and return only the segments.
+
+    See transcribe_audio_chunk, which also returns where the chunk starts in
+    the session recording.
+
+    Args:
+        audio_bytes: Raw audio bytes.
+        content_type: MIME type of the audio.
+        batch_size (int): Batch size for WhisperX transcription.
+        session_id: Campaign/session key for timeline and map storage.
+
+    Returns:
+        list | None: List of filtered segments with speaker labels.
+    """
+    chunk = await transcribe_audio_chunk(audio_bytes, content_type, batch_size, session_id)
+    return chunk.segments
+
+
+async def transcribe_audio_chunk(
+    audio_bytes: bytes, content_type: str, batch_size: int = 16, session_id: str = 'unsaved'
+) -> TranscribedChunk:
     """Transcribe audio bytes with speaker diarization and voiceprint recognition.
 
     Combines player voiceprints with session audio, performs WhisperX transcription,
@@ -251,9 +399,11 @@ async def transcribe_audio(
         audio_bytes: Raw audio bytes.
         content_type: MIME type of the audio.
         batch_size (int): Batch size for WhisperX transcription.
+        session_id: Campaign/session key for timeline and map storage.
 
     Returns:
-        list | None: List of filtered segments with speaker labels, or None on error.
+        TranscribedChunk with the filtered segments (speaker labels, session
+        clock times) and the chunk's offset in the session recording.
     """
     ensure_transcription_models_loaded()
 
@@ -266,7 +416,9 @@ async def transcribe_audio(
             break
 
     if not settings.enable_diarization:
-        return await _transcribe_raw_session_audio(audio_bytes, fileExtension, batch_size)
+        return await _transcribe_raw_session_audio(
+            audio_bytes, fileExtension, batch_size, session_id
+        )
 
     players = await store.list_players()
     print(len(players))
@@ -283,6 +435,8 @@ async def transcribe_audio(
         speaker_order.append(p.name)  # Kombiniere die Session-Aufnahme
 
     session_audio = AudioSegment.from_file(BytesIO(audio_bytes))
+    # Claim this chunk's place on the session clock before transcribing.
+    offset = await transcript_store.reserve_audio_span(session_id, len(session_audio) / 1000)
     intro_duration_ms = len(combined_audio)
     combined_audio += session_audio
     # export
@@ -373,6 +527,8 @@ async def transcribe_audio(
 
         # remove voice notes
         filtered_segments = [seg for seg in resultB['segments'] if seg['start'] > intro_duration_s]
+        # Drop the voiceprint intro from the times and place the chunk on the session clock.
+        _shift_segments(filtered_segments, offset - intro_duration_s)
 
         # 7. Embed the resulting text
         texts = []
@@ -389,16 +545,17 @@ async def transcribe_audio(
             start_times.append(float(seg.get('start', 0.0)))
 
         if texts:
-            embedd_transcriptions(embedding_text=texts, speakers=speakers, timestamps=start_times)
-
-            events = extract_events_from_transcriptions(
-                texts=texts, speakers=speakers, timestamps=start_times
+            await _store_transcript(filtered_segments, session_id)
+            saved_chunks = embedd_transcriptions(
+                embedding_text=texts,
+                speakers=speakers,
+                timestamps=start_times,
+                session_id=session_id,
             )
-            if events:
-                await timeline_store.add_events(events)
-                print(f'Generated {len(events)} timeline events from transcription.')
 
-        return filtered_segments
+            await _store_timeline_and_map(texts, speakers, start_times, session_id, saved_chunks)
+
+        return TranscribedChunk(filtered_segments, offset)
 
         # # Return the diarized segments
         # return final_segments

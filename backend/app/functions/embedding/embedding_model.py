@@ -3,6 +3,7 @@
 import os
 import shutil
 import time
+from collections.abc import Iterable
 from uuid import UUID
 
 import numpy as np
@@ -12,11 +13,32 @@ from langchain_core.documents import Document
 
 from app.core.chat_store import chat_store
 from app.core.config import settings
+from app.domain.session_state import LEGACY_TRANSCRIPT_UID, session_registry
 from app.functions.embedding.entity_extractor import entities_as_metadata
 
 
+def _transcription_filter(session_id: str | None) -> dict:
+    """Build the metadata filter for transcription chunks.
+
+    Args:
+        session_id: Session key to restrict the chunks to. None matches the
+            transcriptions of every session.
+
+    Returns:
+        A ChromaDB ``where`` filter.
+    """
+    if session_id is None:
+        return {'source': 'transcriptions'}
+    return {
+        '$and': [{'source': 'transcriptions'}, {'session_id': session_registry.uid_for(session_id)}]
+    }
+
+
 def embedding_search(
-    query: str, source: bool = False, persist_directory: str | None = None
+    query: str,
+    source: bool = False,
+    persist_directory: str | None = None,
+    session_id: str | None = None,
 ) -> list[Document]:
     """Perform similarity search over ChromaDB embeddings.
 
@@ -25,6 +47,8 @@ def embedding_search(
         source (bool): If True, search only rulebook embeddings; otherwise search
             both rulebook and transcriptions.
         persist_directory (str | None): Optional custom ChromaDB path.
+        session_id: Session key whose transcriptions may be searched. None
+            searches the transcriptions of every session.
 
     Returns:
         list[Document]: List of Document objects from the vector store.
@@ -46,7 +70,7 @@ def embedding_search(
     else:
         results_rulebook = vectorstore.similarity_search(query, k=2, filter={'source': 'rulebook'})
         results_transcriptions = vectorstore.similarity_search(
-            query, k=settings.embedding_top_k, filter={'source': 'transcriptions'}
+            query, k=settings.embedding_top_k, filter=_transcription_filter(session_id)
         )
 
         results = results_rulebook + results_transcriptions
@@ -62,11 +86,15 @@ def embedding_search(
     return results
 
 
-def get_all_transcription_documents(persist_directory: str | None = None) -> list[Document]:
-    """Retrieve all transcription documents from ChromaDB.
+def get_all_transcription_documents(
+    persist_directory: str | None = None, session_id: str | None = None
+) -> list[Document]:
+    """Retrieve transcription documents from ChromaDB.
 
     Args:
         persist_directory (str | None): Optional custom ChromaDB path.
+        session_id: Session key whose transcriptions are returned. None
+            returns the transcriptions of every session.
 
     Returns:
         List of Document objects with source='transcriptions'.
@@ -76,7 +104,7 @@ def get_all_transcription_documents(persist_directory: str | None = None) -> lis
 
     vectorstore = Chroma(persist_directory=persist_directory)
     entries = vectorstore._collection.get(
-        where={'source': 'transcriptions'}, include=['documents', 'metadatas']
+        where=_transcription_filter(session_id), include=['documents', 'metadatas']
     )
 
     documents = entries.get('documents') or []
@@ -92,14 +120,24 @@ def embedd_transcriptions(
     speakers: list[str],
     timestamps: list[float] | None = None,
     persist_directory: str | None = None,
+    session_id: str | None = None,
 ):
     """Embed transcription texts with speaker metadata into ChromaDB.
+
+    Every chunk is tagged with the permanent uid of its session, so
+    retrieval can be restricted to one session.
 
     Args:
         embedding_text (list[str]): List of text strings to embed.
         speakers: List of speaker names corresponding to each text.
         timestamps: Optional list of audio start times (seconds) for each text.
         persist_directory (str | None): Optional custom ChromaDB path.
+        session_id: Key of the session the texts were recorded in.
+
+    Returns:
+        The saved chunks in the order of ``embedding_text``. Each one carries
+        the entities extracted from its text, so callers can reuse them
+        instead of extracting them again.
 
     Raises:
         ValueError: If embedding_text and speakers have different lengths.
@@ -117,6 +155,8 @@ def embedd_transcriptions(
             f'timestamps ({len(timestamps)}) and embedding_text ({len(embedding_text)}) must have the same length'
         )
 
+    session_uid = session_registry.uid_for(session_id) if session_id else LEGACY_TRANSCRIPT_UID
+
     # Load embedding model locally
     embedding_model = SentenceTransformerEmbeddings(model_name=settings.embedding_model)
 
@@ -126,7 +166,7 @@ def embedd_transcriptions(
         metadata = {
             'source': 'transcriptions',
             'player_id': speakers[i],
-            'session_id': 'none',  # Update here later
+            'session_id': session_uid,
             'path': 'none',
             **entity_metadata,
         }
@@ -135,6 +175,64 @@ def embedd_transcriptions(
         documents.append(Document(page_content=text, metadata=metadata))
 
     write_to_ChromaDB(persist_directory, documents, embedding_model)
+    return documents
+
+
+def _normalize_chunk_text(text: str) -> str:
+    """Normalize whitespace so a stored chunk can be matched to a transcript line."""
+    return ' '.join(str(text).split())
+
+
+def retag_transcriptions(
+    texts: Iterable[str], from_uid: str, to_uid: str, persist_directory: str | None = None
+) -> int:
+    """Move one session's transcription chunks from one session uid to another.
+
+    Only the chunks whose text appears in ``texts`` are moved, which is what
+    keeps an import from claiming another campaign's recordings: before
+    Release 4 every campaign shared one ChromaDB and every save copied the
+    whole store, so a saved database holds chunks that belong elsewhere.
+
+    Args:
+        texts: The session's own transcript lines, from its transcript.json.
+        from_uid: The uid the chunks carry now (``none`` for an untagged save).
+        to_uid: The uid of the session they belong to.
+        persist_directory (str | None): Optional custom ChromaDB path.
+
+    Returns:
+        The number of chunks that were re-tagged.
+    """
+    if persist_directory is None:
+        persist_directory = settings.chroma_db_path
+
+    wanted = {_normalize_chunk_text(text) for text in texts if str(text).strip()}
+    if not wanted or from_uid == to_uid:
+        return 0
+
+    if not os.path.exists(os.path.join(persist_directory, 'chroma.sqlite3')):
+        return 0
+
+    collection = Chroma(persist_directory=persist_directory)._collection
+    entries = collection.get(
+        where={'$and': [{'source': 'transcriptions'}, {'session_id': from_uid}]},
+        include=['documents', 'metadatas'],
+    )
+    ids = entries.get('ids') or []
+    documents = entries.get('documents') or []
+    metadatas = entries.get('metadatas') or []
+
+    matched_ids = []
+    matched_metadatas = []
+    for chunk_id, document, metadata in zip(ids, documents, metadatas):
+        if _normalize_chunk_text(document) in wanted:
+            matched_ids.append(chunk_id)
+            matched_metadatas.append({**(metadata or {}), 'session_id': to_uid})
+
+    if not matched_ids:
+        return 0
+
+    collection.update(ids=matched_ids, metadatas=matched_metadatas)
+    return len(matched_ids)
 
 
 def embedd_rulebook(
@@ -203,11 +301,16 @@ def read_text_files(rulebook_folder: str | None = None) -> tuple[list[str], list
     return texts, txt_paths
 
 
-def delete_transcription_embeddings(persist_directory: str | None = None):
-    """Delete all transcription documents from ChromaDB.
+def delete_transcription_embeddings(
+    persist_directory: str | None = None, session_id: str | None = None
+):
+    """Delete transcription documents from ChromaDB.
 
     Args:
         persist_directory (str | None): Optional custom ChromaDB path.
+        session_id (str | None): Only delete the recordings of this session.
+            ``None`` deletes every session's recordings, which is what startup
+            maintenance wants and what a user never triggers.
     """
     if persist_directory is None:
         persist_directory = settings.chroma_db_path
@@ -222,7 +325,10 @@ def delete_transcription_embeddings(persist_directory: str | None = None):
     vectorstore = Chroma(persist_directory=persist_directory, embedding_function=embedding_model)
 
     collection = vectorstore._collection
-    all_docs = collection.get(include=['metadatas'])
+    if session_id is None:
+        all_docs = collection.get(include=['metadatas'])
+    else:
+        all_docs = collection.get(where=_transcription_filter(session_id), include=['metadatas'])
 
     ids_to_delete = [
         doc_id
@@ -438,7 +544,7 @@ def embed_text(embedding_text: str) -> list[float]:
 
 
 async def embedding_search_on_chat_history(
-    query: str, query_embedding: list[float], player_id: UUID
+    query: str, query_embedding: list[float], player_id: UUID, session_id: str
 ) -> list[dict]:
     """Perform similarity search over in-memory chat history embeddings.
 
@@ -449,6 +555,7 @@ async def embedding_search_on_chat_history(
         query: The user's original query text.
         query_embedding: The embedding vector for the query.
         player_id: The player's UUID.
+        session_id: Key of the session whose conversation is searched.
 
     Returns:
         List of chat history message dicts, highest similarity first,
@@ -457,7 +564,7 @@ async def embedding_search_on_chat_history(
     top_k = settings.embedding_top_k
     query_embedding = np.array(query_embedding)
 
-    history = await chat_store.history(player_id)
+    history = await chat_store.history(session_id, player_id)
     if not history or len(query_embedding) == 0:
         query_as_history = [{'role': 'user', 'content': query}]
         return query_as_history

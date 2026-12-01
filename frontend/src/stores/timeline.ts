@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import * as api from '@/api/timelineAPI'
 import type { TimelineEventOut, EventType } from '@/api/timelineAPI'
+import { useSessionStore } from '@/stores/session'
 
 /**
  * Timeline store – manages session timeline events: fetching, generating,
@@ -16,6 +17,8 @@ export const useTimelineStore = defineStore('timeline', () => {
   const generating = ref(false)
   /** Last error message, if any. */
   const error = ref<string | null>(null)
+  /** Session the cached events belong to, or null when nothing was loaded yet. */
+  const sessionId = ref<string | null>(null)
 
   /** Total number of events currently in the store. */
   const eventCount = computed(() => events.value.length)
@@ -42,17 +45,44 @@ export const useTimelineStore = defineStore('timeline', () => {
     return grouped
   })
 
+  function resolveSessionId(forSessionId?: string) {
+    return forSessionId ?? useSessionStore().sessionId
+  }
+
   /**
-   * Fetch timeline events for the given session from the backend.
-   * @param sessionId - Session identifier (defaults to 'default').
+   * Point the store at a session. Events of any other session are dropped
+   * immediately, so a previous session's timeline is never shown.
    */
-  async function fetchEvents(sessionId = 'default') {
+  function switchSession(id: string) {
+    if (sessionId.value === id) return
+    sessionId.value = id
+    events.value = []
+    error.value = null
+  }
+
+  /** Forget everything that was loaded. */
+  function reset() {
+    sessionId.value = null
+    events.value = []
+    error.value = null
+  }
+
+  /**
+   * Fetch timeline events for the active campaign/session.
+   * @param sessionId - Optional override. Defaults to the session store key.
+   */
+  async function fetchEvents(forSessionId?: string) {
+    const id = resolveSessionId(forSessionId)
+    switchSession(id)
     loading.value = true
     error.value = null
     try {
-      const response = await api.listEvents(sessionId)
+      const response = await api.listEvents(id)
+      // Ignore an answer that arrives after the user switched to another session.
+      if (sessionId.value !== id) return
       events.value = response?.events ?? []
     } catch (err) {
+      if (sessionId.value !== id) return
       error.value = err instanceof Error ? err.message : 'Failed to load events'
       events.value = []
     } finally {
@@ -62,16 +92,18 @@ export const useTimelineStore = defineStore('timeline', () => {
 
   /**
    * Request the backend to generate timeline events from session data.
-   * @param sessionId - Session identifier.
+   * @param sessionId - Optional override. Defaults to the session store key.
    * @returns The generate response or null on failure.
    */
-  async function generateEvents(sessionId = 'default') {
+  async function generateEvents(forSessionId?: string) {
+    const id = resolveSessionId(forSessionId)
     if (generating.value) return
+    switchSession(id)
     generating.value = true
     error.value = null
     try {
-      const response = await api.generateEvents(sessionId)
-      events.value = response?.events ?? []
+      const response = await api.generateEvents(id)
+      if (sessionId.value === id) events.value = response?.events ?? []
       return response
     } catch (err) {
       error.value = err instanceof Error ? err.message : 'Failed to generate events'
@@ -96,11 +128,13 @@ export const useTimelineStore = defineStore('timeline', () => {
 
   /**
    * Clear all events for a session on the backend and in the local store.
-   * @param sessionId - Session identifier.
+   * @param sessionId - Optional override. Defaults to the session store key.
    */
-  async function clearEvents(sessionId = 'default') {
+  async function clearEvents(forSessionId?: string) {
+    const id = resolveSessionId(forSessionId)
+    switchSession(id)
     try {
-      await api.clearSessionEvents(sessionId)
+      await api.clearSessionEvents(id)
       events.value = []
     } catch (err) {
       error.value = err instanceof Error ? err.message : 'Failed to clear events'
@@ -112,11 +146,13 @@ export const useTimelineStore = defineStore('timeline', () => {
     loading,
     generating,
     error,
+    sessionId,
     eventCount,
     eventsByType,
     fetchEvents,
     generateEvents,
     removeEvent,
     clearEvents,
+    reset,
   }
 })

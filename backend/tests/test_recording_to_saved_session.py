@@ -471,9 +471,7 @@ class RecordingToSavedSessionFlowTests(PipelineTestCase):
         await self.client.delete(f'/timeline/events/{timeline["events"][2]["id"]}')
 
         res = await self.client.post(
-            '/map/generate',
-            json={'session_id': self.draft_id},
-            headers=self.leader_headers,
+            '/map/generate', json={'session_id': self.draft_id}, headers=self.leader_headers
         )
 
         self.assertEqual(res.status_code, 200)

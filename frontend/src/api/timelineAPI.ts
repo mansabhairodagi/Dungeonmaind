@@ -58,7 +58,9 @@ async function throwTimelineError(res: Response): Promise<never> {
  * Fetch all timeline events for a given session.
  * @param sessionId - The session identifier (defaults to 'unsaved').
  */
-export async function listEvents(sessionId = UNSAVED_SESSION_ID): Promise<TimelineEventListResponse> {
+export async function listEvents(
+  sessionId = UNSAVED_SESSION_ID,
+): Promise<TimelineEventListResponse> {
   const url = new URL('/timeline/events', base())
   url.searchParams.set('session_id', sessionId)
   const res = await fetch(url.toString())

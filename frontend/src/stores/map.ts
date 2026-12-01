@@ -113,7 +113,11 @@ export const useMapStore = defineStore('map', () => {
     const active = useSessionStore().sessionId
     if (id !== active && id !== sessionId.value) return
 
-    const graph = mapApi.graphFromLocationsAndEdges(id, payload.locations ?? [], payload.edges ?? [])
+    const graph = mapApi.graphFromLocationsAndEdges(
+      id,
+      payload.locations ?? [],
+      payload.edges ?? [],
+    )
     sessionId.value = id
     nodes.value = graph.nodes ?? []
     edges.value = graph.edges ?? []

@@ -71,9 +71,7 @@ async def transcribe_audio_file(
         audio_bytes = await audio.read()
 
         chunk = await transcribe_audio_chunk(
-            audio_bytes,
-            content_type=audio.content_type or '',
-            session_id=resolved_session_id,
+            audio_bytes, content_type=audio.content_type or '', session_id=resolved_session_id
         )
         return TranscriptionResponse(output=chunk.segments, audio_offset=chunk.audio_offset)
 

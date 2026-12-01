@@ -509,8 +509,7 @@ def _resequence_edges(edges: list[MapEdge]) -> list[MapEdge]:
 
 
 def next_location_id(
-    locations: list[MapLocation],
-    overrides: SessionMapOverrides | None = None,
+    locations: list[MapLocation], overrides: SessionMapOverrides | None = None
 ) -> str:
     """Return a loc_N id not used by the graph or stored DM corrections.
 
@@ -528,15 +527,13 @@ def next_location_id(
 
 
 def _next_location_id(
-    locations: list[MapLocation],
-    overrides: SessionMapOverrides | None = None,
+    locations: list[MapLocation], overrides: SessionMapOverrides | None = None
 ) -> str:
     return next_location_id(locations, overrides)
 
 
 def _known_location_ids(
-    locations: list[MapLocation],
-    overrides: SessionMapOverrides | None = None,
+    locations: list[MapLocation], overrides: SessionMapOverrides | None = None
 ) -> set[str]:
     ids = {location.id for location in locations if location.id}
     if overrides is None:

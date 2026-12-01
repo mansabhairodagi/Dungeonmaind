@@ -516,13 +516,9 @@ class TwoSessionsNeverMixTests(SessionIsolationTestCase):
     async def test_map_generation_uses_only_this_sessions_events(self) -> None:
         _, second = await self._play_two_games()
 
-
         res = await self.client.post(
-            '/map/generate',
-            json={'session_id': second},
-            headers={'X-Player-Id': self.leader_id},
+            '/map/generate', json={'session_id': second}, headers={'X-Player-Id': self.leader_id}
         )
-
 
         body = res.json()
         self.assertEqual(body['session_id'], second)

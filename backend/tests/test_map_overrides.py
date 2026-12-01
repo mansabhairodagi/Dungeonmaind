@@ -520,29 +520,19 @@ class MapOverridesRouterTests(unittest.IsolatedAsyncioTestCase):
 
         rename = await self.client.post(
             '/map/overrides/rename',
-            json={
-                'session_id': 'sess-overrides',
-                'location_id': 'loc_1',
-                'canonical_name': 'Nope',
-            },
+            json={'session_id': 'sess-overrides', 'location_id': 'loc_1', 'canonical_name': 'Nope'},
             headers=member_headers,
         )
         self.assertEqual(rename.status_code, 403)
 
         generate = await self.client.post(
-            '/map/generate',
-            json={'session_id': 'sess-overrides'},
-            headers=member_headers,
+            '/map/generate', json={'session_id': 'sess-overrides'}, headers=member_headers
         )
         self.assertEqual(generate.status_code, 403)
 
         unauthenticated = await self.client.post(
             '/map/overrides/rename',
-            json={
-                'session_id': 'sess-overrides',
-                'location_id': 'loc_1',
-                'canonical_name': 'Nope',
-            },
+            json={'session_id': 'sess-overrides', 'location_id': 'loc_1', 'canonical_name': 'Nope'},
         )
         self.assertEqual(unauthenticated.status_code, 403)
 
@@ -591,11 +581,7 @@ class MapOverridesRouterTests(unittest.IsolatedAsyncioTestCase):
 
         rename = await self._post(
             '/map/overrides/rename',
-            json={
-                'session_id': 'sess-overrides',
-                'location_id': 'loc_1',
-                'canonical_name': 'Nope',
-            },
+            json={'session_id': 'sess-overrides', 'location_id': 'loc_1', 'canonical_name': 'Nope'},
         )
         generate = await self._post('/map/generate', json={'session_id': 'sess-overrides'})
         tag = await self._post(
@@ -618,11 +604,7 @@ class MapOverridesRouterTests(unittest.IsolatedAsyncioTestCase):
         member = store.group.add_player('Kim', Role.member)
         as_member = await self.client.post(
             '/map/overrides/rename',
-            json={
-                'session_id': 'sess-overrides',
-                'location_id': 'loc_1',
-                'canonical_name': 'Nope',
-            },
+            json={'session_id': 'sess-overrides', 'location_id': 'loc_1', 'canonical_name': 'Nope'},
             headers={'X-Player-Id': str(member.id)},
         )
         self.assertEqual(as_member.status_code, 403, as_member.text)

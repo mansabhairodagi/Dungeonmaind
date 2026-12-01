@@ -35,7 +35,7 @@ Starts **frontend**, **backend**, and **Ollama** together. First build can take 
 - Ollama: **http://localhost:11434**
 - Click **Check/Set Connection** (default URL `http://localhost:8000`).
 - Click **Join as new Player** → choose **Leader** (only on localhost) → enter your local network IP and name → **Join**.
-- Record a session, then ask questions or visit **/timeline** to see generated events.
+- Record a session, then ask questions, visit **/timeline** to see generated events, or visit **/map** to see the places of the session.
 
 ### Useful Compose commands
 ```bash
@@ -232,6 +232,14 @@ See the README.md file in the 'frontend' folder. (first run ```npm install```, t
 	```
 2. Optional: enable “show matching rulebook pages”. If enabled, it calls the rulebook search endpoint and shows markdown results with next/previous navigation.
 3.The LLM will respond based on the stored transcriptions which is displayed as a rendered markdown.
+
+
+### Timeline and Map
+1. On **/timeline**, the Leader clicks **Generate Events** to extract events from the saved transcript, and **Generate Map** to build the map from them. Regenerating never runs the transcription again.
+2. On **/map**, the places of the session are drawn on a schematic map. Places that the group describes relative to each other ("Oakwood lies north of Silver Lake", "the cellar inside the Keep") are laid out in that direction.
+3. Click a place to see its timeline events and every moment it was mentioned. The recording plays from the first mention.
+4. The Leader can correct the map: rename, merge or split places, add or remove connections, and tag relationships on the transcript line where they were said. Corrections are kept when the map is regenerated.
+5. Only the Leader can generate or edit the map. All players see the changes live, without a page refresh.
 
 
 ### Party Management

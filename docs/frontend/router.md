@@ -12,6 +12,7 @@ Vue Router configuration with authentication guards.
 | `/config` | `ConfigView` | Yes | Configuration page |
 | `/rulebook` | `RulebookView` | Yes | Rulebook browser |
 | `/timeline` | `TimelineView` | Yes | Timeline viewer |
+| `/map` | `MapView` | Yes | Geographic map of the session |
 
 ## Auth Guard
 

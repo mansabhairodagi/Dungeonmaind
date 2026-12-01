@@ -39,7 +39,6 @@ plugins:
             show_source: true
             show_bases: true
             show_inheritance_diagram: true
-            show_inheritance_diagram_direction: TD
             show_root_heading: true
             show_root_toc_entry: true
             show_category_heading: true
@@ -77,6 +76,8 @@ nav:
     - Routers:
       - backend/routers/players.md
       - backend/routers/timeline.md
+      - backend/routers/map.md
+      - backend/routers/session.md
       - backend/routers/config.md
       - backend/routers/llm.md
       - backend/routers/process_audio.md
@@ -91,7 +92,7 @@ nav:
       - backend/functions/embedding.md
       - backend/functions/llm.md
       - backend/functions/audio.md
-
+      - backend/functions/geo.md
       - backend/functions/export_import.md
   - Frontend:
     - Overview: frontend/overview.md

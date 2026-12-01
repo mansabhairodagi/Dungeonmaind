@@ -128,10 +128,34 @@ graph TB
       B->>W: Transcribe + diarize
       W-->>B: Transcript with speaker labels
       B->>B: Match speakers to voiceprints
-      B->>C: Store transcription embeddings
-      B->>O: Extract timeline events
+      B->>B: Place segments on the session clock
+      B->>C: Store transcription embeddings + entities
+      B->>O: Extract timeline events (reusing saved entities)
       O-->>B: Structured event data
-      B->>F: Return transcription + events
+      B->>B: Rebuild the map and reapply DM corrections
+      B->>F: Return transcription + audio_offset
+    ```
+
+=== "Map Generation"
+
+    ```mermaid
+    sequenceDiagram
+      participant L as Leader (browser)
+      participant B as Backend
+      participant T as Timeline / Transcript stores
+      participant OV as map_overrides.json
+      participant P as All players (WebSocket)
+
+      L->>B: POST /map/generate (session_id, X-Player-Id)
+      B->>B: Check active session (409) and leader (403)
+      B->>T: Read timeline events + transcript.json
+      B->>B: Resolve places, travel links, spatial relations
+      B->>OV: Load DM corrections
+      B->>B: Apply renames, merges, splits, links, tags
+      B-->>L: Map graph
+      B-->>P: map_updated (graph)
+      L->>B: Click place, GET /map/locations/ID/mentions
+      B-->>L: Transcript times → browser plays the recording
     ```
 
 === "Q&A Pipeline"
@@ -169,6 +193,9 @@ graph TB
       Note over P1,P2: Bidirectional state sync
       P1->>WS: update_player (hp, abilities)
       WS-->>P2: player_updated (P1)
+      Note over WS: P1 generates or edits the map over HTTP
+      WS-->>P1: map_updated (graph)
+      WS-->>P2: map_updated (graph)
       P1->>WS: disconnect
       WS-->>P2: player_left (P1)
     ```
@@ -184,6 +211,7 @@ graph TB
   Config["ConfigView<br/><small>Model config</small>"]
   Timeline["TimelineView<br/><small>Event timeline</small>"]
   Rulebook["RulebookView<br/><small>SRD browser</small>"]
+  Map["MapView<br/><small>Geographic map</small>"]
   About["AboutView"]
 
   HH["HomeHeader<br/><small>Session mgmt, export/import</small>"]
@@ -202,6 +230,7 @@ graph TB
   Router --> Config
   Router --> Timeline
   Router --> Rulebook
+  Router --> Map
   Router --> About
   Home --> HH
   Home --> SO
@@ -212,13 +241,17 @@ graph TB
   RR --> JL
   RR --> DW
   RR --> AS
+  MEP["MapEditPanel<br/><small>DM corrections</small>"]
+  MRT["MapRelationshipTagger<br/><small>Relationship tags</small>"]
+  Map --> MEP
+  Map --> MRT
 
   classDef root fill:#4f46e5,color:#fff,stroke:#3730a3
   classDef view fill:#0891b2,color:#fff,stroke:#0e7490
   classDef comp fill:#7c3aed,color:#fff,stroke:#5b21b6
   class App root
-  class Login,Home,Config,Timeline,Rulebook,About view
-  class HH,SO,QS,RS,AUS,RR,JL,DW,AS comp
+  class Login,Home,Config,Timeline,Rulebook,Map,About view
+  class HH,SO,QS,RS,AUS,RR,JL,DW,AS,MEP,MRT comp
 ```
 
 ## Data Storage
@@ -226,10 +259,15 @@ graph TB
 | Store | Technology | Location | Contents | Persistence |
 |-------|-----------|----------|----------|-------------|
 | **Vector Store** | ChromaDB | `backend/data/chroma_db/` | Embeddings (transcriptions + rulebook) | Disk (SQLite + Parquet) |
-| **Session Exports** | JSON files | `backend/data/SavedSessions/` | Player groups + config snapshots | Disk (manual save/load) |
+| **Session Exports** | JSON files | `backend/data/SavedSessions/` | Player groups + config snapshots, plus `transcript.json`, `timeline.json` and `map.json` per session | Disk (manual save/load) |
+| **DM Map Corrections** | JSON file | `backend/data/map_overrides.json` | Renames, merges, splits, connections and relationship tags per session | Disk (written on every edit) |
+| **Session Registry** | JSON file | `backend/data/sessions.json` | Permanent session uids (git-ignored) | Disk |
 | **Rulebook** | Markdown files | `backend/data/markdowns/` | D&D 5e SRD content | Disk (read-only) |
 | **Player State** | In-memory dict | `SingleGroupStore` | Current session players | Memory (lost on restart) |
-| **Timeline Events** | In-memory list | `TimelineStore` | Timeline events cache | Memory (lost on restart) |
+| **Timeline Events** | In-memory list | `TimelineStore` | Timeline events per session | Memory; saved in `timeline.json` with the session |
+| **Transcript** | In-memory list | `TranscriptStore` | Transcript segments on one clock per session | Memory; saved in `transcript.json` with the session |
+| **Map Graph** | In-memory dict | `MapStore` | Places and edges per session | Memory; saved in `map.json` with the session |
+| **Session Audio** | Browser memory | Playback store (frontend) | Audio sent for transcription, for map playback | Browser tab only (never sent to disk) |
 | **Chat History** | In-memory dict | `ChatStore` | Per-player LLM chat history | Memory (lost on restart) |
 
 ## Architecture Decisions

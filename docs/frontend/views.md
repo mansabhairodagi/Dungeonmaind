@@ -37,9 +37,28 @@ Interactive timeline event viewer with:
 
 - Filter events by type (combat, exploration, dialog, etc.)
 - Event detail expansion
-- Generate events from transcriptions
+- Generate events from the saved transcript (no new Whisper run); the backend also rebuilds the saved map from the new events
+- **Generate Map** button (leader only, disabled until events exist)
+- Errors from Generate Events and Generate Map are shown on this page
 - Delete individual events or clear all
 - Color-coded event categories
+
+## MapView
+
+Schematic map of the places in the current session.
+
+- Loads the map from the backend; falls back to the timeline's location entities when the map API is unavailable
+- Shows "Map API unavailable" only when the API is really down
+- **Generate Events** button (for every player; for the leader it also rebuilds the map) and **Generate map / Regenerate map** button (leader only); "Regenerate map" once the map has places
+- Layout from spatial relationships (`utils/mapLayout.ts`): `north_of` places above, `east_of` places to the right, `inside` places next to their container, `near` places close together, with no overlap. The same graph always draws the same way. Maps without relationships use the journey layout (visit order)
+- Selecting a place highlights its links and lists its timeline events and every moment it was mentioned
+- Clicking a place plays the session recording from its first mention; each listed mention can be played
+- Live updates: applies `map_updated` events from the WebSocket, so changes appear without a refresh
+
+### Sub-components
+
+- **MapEditPanel** — Leader-only DM corrections for the selected place: rename, merge, split (choose which events move to the new place), connect (travel or near) and disconnect
+- **MapRelationshipTagger** — Leader-only panel that lists the transcript lines naming the selected place. The leader picks a line, a relationship (near, inside, north/south/east/west) and the other place. Existing relationships can be removed. Tags are saved in `map_overrides.json` and survive regenerating the map
 
 ## RulebookView
 

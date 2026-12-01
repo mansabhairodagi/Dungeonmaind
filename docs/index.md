@@ -9,9 +9,12 @@ A locally-running AI-assisted web application for Dungeons & Dragons players. Re
 - **LLM-Powered Q&A** — Ask questions about your campaign; answers are grounded in your actual session transcripts
 - **Rulebook Integration** — Browse and search the D&D 5e SRD rulebook embedded into the knowledge base
 - **Timeline Events** — Automatically extract structured events (combat, exploration, dialog) from transcriptions
+- **Geographic Mapping** — Build a map of the places in a session from the timeline and transcript; lay places out by spoken spatial relationships (near, inside, north/south/east/west); jump the recording to where a place was mentioned
+- **DM Map Corrections** — The leader can rename, merge, split and connect places and tag relationships; corrections survive regenerating the map and update for all players live
+- **Session Isolation** — Each session keeps its own transcript, timeline, map and chat; saved sessions restore all of them
 - **Entity Extraction** — Identify locations, NPCs, items, and temporal references from session text
 - **Player Management** — Real-time player presence via WebSocket; HP tracking, damage/heal, voiceprint linking
-- **Export/Import** — Save and restore complete session snapshots (players, settings, vector DB)
+- **Export/Import** — Save and restore complete session snapshots (players, settings, vector DB, transcript, timeline and map)
 - **Dice Rolling** — Built-in dice roller (d4 through d100)
 
 ## Architecture
